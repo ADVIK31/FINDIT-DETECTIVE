@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import (
     APIRouter,
     Depends,
@@ -28,6 +30,8 @@ from app.schemas.reports import (
 from app.security.auth import PermissionDeniedError
 from app.security.rate_limit import RateLimitExceededError
 from app.services.workflow import DomainNotFoundError, DomainValidationError, WorkflowService
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
@@ -158,7 +162,8 @@ def get_report_photo_signed_url(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except PermissionDeniedError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
-    except Exception:
+    except Exception as exc:
+        logger.warning("Signed photo URL unavailable for report=%s (%s)", report_id, type(exc).__name__)
         signed_url = None
     return {
         "report_id": report_id,

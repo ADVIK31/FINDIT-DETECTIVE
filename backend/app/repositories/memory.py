@@ -272,9 +272,11 @@ class InMemoryRepository:
             for rid in to_delete:
                 rec = self._reports.pop(rid, None)
                 if rec:
-                    for field in ("photo_object_key", "photo_thumb_key"):
-                        if rec.get(field):
-                            media_keys.append(str(rec[field]))
+                    media_keys.extend(
+                        str(rec[field])
+                        for field in ("photo_object_key", "photo_thumb_key")
+                        if rec.get(field)
+                    )
                 self._secrets.pop(rid, None)
             return len(to_delete), media_keys
 
@@ -425,20 +427,23 @@ class InMemoryRepository:
                 rec["claimant_confirmed"] = True
 
             if rec["claimant_confirmed"] and rec["staff_confirmed"]:
-                rec["redeemed"] = True
-                rec["state"] = CaseState.RETURNED.value
-                rec["sealed_token"] = None
-                rec["redeemed_at"] = now
-                claim = self._claims.get(rec["claim_id"])
-                if claim:
-                    claim["state"] = CaseState.RETURNED.value
-                    claim["updated_at"] = now
-                for rid in (rec["lost_report_id"], rec["found_report_id"]):
-                    rep = self._reports.get(rid)
-                    if rep:
-                        rep["state"] = CaseState.RETURNED.value
-                        rep["updated_at"] = now
+                self._apply_pickup_returned_locked(rec, now)
             return copy.deepcopy(rec)
+
+    def _apply_pickup_returned_locked(self, rec: dict[str, Any], now: datetime) -> None:
+        rec["redeemed"] = True
+        rec["state"] = CaseState.RETURNED.value
+        rec["sealed_token"] = None
+        rec["redeemed_at"] = now
+        claim = self._claims.get(rec["claim_id"])
+        if claim:
+            claim["state"] = CaseState.RETURNED.value
+            claim["updated_at"] = now
+        for rid in (rec["lost_report_id"], rec["found_report_id"]):
+            rep = self._reports.get(rid)
+            if rep:
+                rep["state"] = CaseState.RETURNED.value
+                rep["updated_at"] = now
 
     def _expire_pickup_locked(self, rec: dict[str, Any], now: datetime) -> None:
         rec["state"] = CaseState.EXPIRED.value
@@ -480,22 +485,9 @@ class InMemoryRepository:
             if not hmac.compare_digest(rec["token_hash"], token_hash):
                 raise PickupRedeemError("Invalid pickup token.", status_code=403)
 
-            rec["redeemed"] = True
             rec["staff_confirmed"] = True
             rec["claimant_confirmed"] = True
-            rec["state"] = CaseState.RETURNED.value
-            rec["sealed_token"] = None
-            rec["redeemed_at"] = now
-
-            claim = self._claims.get(rec["claim_id"])
-            if claim:
-                claim["state"] = CaseState.RETURNED.value
-                claim["updated_at"] = now
-            for rid in (rec["lost_report_id"], rec["found_report_id"]):
-                rep = self._reports.get(rid)
-                if rep:
-                    rep["state"] = CaseState.RETURNED.value
-                    rep["updated_at"] = now
+            self._apply_pickup_returned_locked(rec, now)
             return copy.deepcopy(rec)
 
     def add_event(self, event: dict[str, Any]) -> dict[str, Any]:

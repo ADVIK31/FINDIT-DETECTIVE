@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 import os
 import platform
-import random
 import statistics
 import sys
 import time
@@ -26,7 +25,6 @@ from app.schemas.common import CampusArea, CaseState, ItemCategory, LocationPrec
 
 
 def generate_synthetic_found_pool(count: int, seed: int = 42) -> list[MatchableReport]:
-    rng = random.Random(seed)  # noqa: S311
     categories = list(ItemCategory)
     areas = list(CampusArea)
     colors = ["black", "navy", "brown", "silver", "red", "grey", "green"]
@@ -39,6 +37,7 @@ def generate_synthetic_found_pool(count: int, seed: int = 42) -> list[MatchableR
         col = colors[i % len(colors)]
         mat = materials[i % len(materials)]
         feat = features[i % len(features)]
+        hours_ago = float(1 + ((i * 73 + seed) % 239))
         pool.append(
             MatchableReport(
                 id=f"SYN-F-{i}",
@@ -46,7 +45,7 @@ def generate_synthetic_found_pool(count: int, seed: int = 42) -> list[MatchableR
                 category=cat,
                 sanitized_description=f"{col} {mat} {cat.value.lower()} with {feat}",
                 area=areas[i % len(areas)],
-                hours_ago=rng.uniform(1.0, 240.0),
+                hours_ago=hours_ago,
                 has_photo=(i % 2 == 0),
                 color=col,
                 material_or_brand=mat,
@@ -59,7 +58,7 @@ def generate_synthetic_found_pool(count: int, seed: int = 42) -> list[MatchableR
 
 
 def percentile(sorted_vals: list[float], p: float) -> float:
-    idx = min(len(sorted_vals) - 1, max(0, int(round((p / 100.0) * (len(sorted_vals) - 1)))))
+    idx = min(len(sorted_vals) - 1, max(0, round((p / 100.0) * (len(sorted_vals) - 1))))
     return sorted_vals[idx]
 
 

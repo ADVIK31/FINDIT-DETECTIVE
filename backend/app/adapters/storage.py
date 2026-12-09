@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from datetime import timedelta
 from typing import Any, Protocol
 
 from app.config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 class MediaStorage(Protocol):
@@ -108,7 +111,8 @@ class GCSMediaStorage:
                     "service_account_email": sa_email,
                     "access_token": creds.token,
                 }
-            except Exception:
+            except Exception as exc:
+                logger.warning("Unable to refresh Workload Identity signing token (%s)", type(exc).__name__)
                 return {}
         return {}
 

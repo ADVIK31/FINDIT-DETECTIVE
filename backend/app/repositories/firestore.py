@@ -83,18 +83,30 @@ class FirestoreRepository:
         )
         return [d.to_dict() or {} for d in query.stream()]
 
-    def update_report(self, report_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
-        ref = self._db.collection("reports").document(report_id)
+    def _update_existing_doc(
+        self,
+        collection: str,
+        doc_id: str,
+        updates: dict[str, Any],
+        *,
+        set_updated_at: bool = True,
+    ) -> dict[str, Any] | None:
+        """Update a Firestore document when present, returning None if it does not exist."""
+        ref = self._db.collection(collection).document(doc_id)
         payload = dict(updates)
-        payload.setdefault("updated_at", datetime.now(UTC))
+        if set_updated_at:
+            payload.setdefault("updated_at", datetime.now(UTC))
         try:
             ref.update(payload)
-        except Exception:
-            if not ref.get().exists:
+        except Exception as exc:
+            if getattr(exc, "code", None) == 404 or not ref.get().exists:
                 return None
             raise
         snap = ref.get()
         return cast(dict[str, Any], snap.to_dict()) if snap.exists else None
+
+    def update_report(self, report_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        return self._update_existing_doc("reports", report_id, updates)
 
     def get_expected_answers(self, report_id: str) -> list[str]:
         snap = (
@@ -126,9 +138,11 @@ class FirestoreRepository:
         media_keys: list[str] = []
         for doc in query.stream():
             data = doc.to_dict() or {}
-            for field in ("photo_object_key", "photo_thumb_key"):
-                if data.get(field):
-                    media_keys.append(str(data[field]))
+            media_keys.extend(
+                str(data[field])
+                for field in ("photo_object_key", "photo_thumb_key")
+                if data.get(field)
+            )
             doc.reference.collection("private_verification").document("answers").delete()
             doc.reference.delete()
             deleted += 1
@@ -181,17 +195,7 @@ class FirestoreRepository:
         return [d.to_dict() or {} for d in query.stream()]
 
     def update_claim(self, claim_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
-        ref = self._db.collection("claims").document(claim_id)
-        payload = dict(updates)
-        payload.setdefault("updated_at", datetime.now(UTC))
-        try:
-            ref.update(payload)
-        except Exception:
-            if not ref.get().exists:
-                return None
-            raise
-        snap = ref.get()
-        return cast(dict[str, Any], snap.to_dict()) if snap.exists else None
+        return self._update_existing_doc("claims", claim_id, updates)
 
     def get_claim_attempts(self, found_report_id: str, user_uid: str) -> int:
         doc_id = f"{found_report_id}__{user_uid}"
@@ -293,15 +297,52 @@ class FirestoreRepository:
         return [d.to_dict() or {} for d in query.stream()]
 
     def update_pickup(self, pickup_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
-        ref = self._db.collection("pickups").document(pickup_id)
-        try:
-            ref.update(updates)
-        except Exception:
-            if not ref.get().exists:
-                return None
-            raise
-        snap = ref.get()
-        return cast(dict[str, Any], snap.to_dict()) if snap.exists else None
+        return self._update_existing_doc("pickups", pickup_id, updates, set_updated_at=False)
+
+    def _expire_pickup_in_tx(
+        self, tx: Any, pickup_ref: Any, rec: dict[str, Any], now_utc: datetime
+    ) -> None:
+        tx.update(pickup_ref, {"state": CaseState.EXPIRED.value, "sealed_token": None})
+        tx.update(
+            self._db.collection("claims").document(rec["claim_id"]),
+            {"state": CaseState.EXPIRED.value, "updated_at": now_utc},
+        )
+        tx.update(
+            self._db.collection("reports").document(rec["lost_report_id"]),
+            {"state": CaseState.EXPIRED.value, "updated_at": now_utc},
+        )
+        tx.update(
+            self._db.collection("reports").document(rec["found_report_id"]),
+            {"state": CaseState.REPORTED.value, "updated_at": now_utc},
+        )
+
+    def _finalize_pickup_return_in_tx(
+        self,
+        tx: Any,
+        pickup_ref: Any,
+        rec: dict[str, Any],
+        now_utc: datetime,
+        extra_updates: dict[str, Any],
+    ) -> dict[str, Any]:
+        updates: dict[str, Any] = {
+            **extra_updates,
+            "redeemed": True,
+            "state": CaseState.RETURNED.value,
+            "sealed_token": None,
+            "redeemed_at": now_utc,
+        }
+        tx.update(pickup_ref, updates)
+        tx.update(
+            self._db.collection("claims").document(rec["claim_id"]),
+            {"state": CaseState.RETURNED.value, "updated_at": now_utc},
+        )
+        for rid in (rec["lost_report_id"], rec["found_report_id"]):
+            tx.update(
+                self._db.collection("reports").document(rid),
+                {"state": CaseState.RETURNED.value, "updated_at": now_utc},
+            )
+        rec.update(updates)
+        return rec
 
     def confirm_pickup_side_atomically(
         self,
@@ -323,57 +364,32 @@ class FirestoreRepository:
             if rec.get("state") != CaseState.PICKUP_ARRANGED.value or rec.get("redeemed"):
                 return "invalid_state", rec
             if _ensure_utc(rec["expires_at"]) <= now_utc:
-                tx.update(pickup_ref, {"state": CaseState.EXPIRED.value, "sealed_token": None})
-                tx.update(
-                    self._db.collection("claims").document(rec["claim_id"]),
-                    {"state": CaseState.EXPIRED.value, "updated_at": now_utc},
-                )
-                tx.update(
-                    self._db.collection("reports").document(rec["lost_report_id"]),
-                    {"state": CaseState.EXPIRED.value, "updated_at": now_utc},
-                )
-                tx.update(
-                    self._db.collection("reports").document(rec["found_report_id"]),
-                    {"state": CaseState.REPORTED.value, "updated_at": now_utc},
-                )
+                self._expire_pickup_in_tx(tx, pickup_ref, rec, now_utc)
                 return "expired", rec
 
             if is_staff:
                 rec["staff_confirmed"] = True
             else:
                 rec["claimant_confirmed"] = True
-
-            updates: dict[str, Any] = {
+            side_updates = {
                 "staff_confirmed": bool(rec["staff_confirmed"]),
                 "claimant_confirmed": bool(rec["claimant_confirmed"]),
             }
             if rec["claimant_confirmed"] and rec["staff_confirmed"]:
-                updates.update(
-                    {
-                        "redeemed": True,
-                        "state": CaseState.RETURNED.value,
-                        "sealed_token": None,
-                        "redeemed_at": now_utc,
-                    }
+                return "ok", self._finalize_pickup_return_in_tx(
+                    tx, pickup_ref, rec, now_utc, side_updates
                 )
-                tx.update(
-                    self._db.collection("claims").document(rec["claim_id"]),
-                    {"state": CaseState.RETURNED.value, "updated_at": now_utc},
-                )
-                for rid in (rec["lost_report_id"], rec["found_report_id"]):
-                    tx.update(
-                        self._db.collection("reports").document(rid),
-                        {"state": CaseState.RETURNED.value, "updated_at": now_utc},
-                    )
-            tx.update(pickup_ref, updates)
-            rec.update(updates)
+            tx.update(pickup_ref, side_updates)
+            rec.update(side_updates)
             return "ok", rec
 
         outcome, rec = _confirm(transaction)
         if outcome == "not_found":
             raise PickupRedeemError("Pickup not found.", status_code=404)
         if outcome == "invalid_state":
-            raise PickupRedeemError(f"Pickup cannot be confirmed in state {rec.get('state')}.", status_code=409)
+            raise PickupRedeemError(
+                f"Pickup cannot be confirmed in state {rec.get('state')}.", status_code=409
+            )
         if outcome == "expired":
             raise PickupRedeemError("Pickup token has expired.", status_code=410)
         return cast(dict[str, Any], rec)
@@ -400,56 +416,30 @@ class FirestoreRepository:
             if rec.get("state") != CaseState.PICKUP_ARRANGED.value:
                 return "inactive", rec
             if _ensure_utc(rec["expires_at"]) <= now_utc:
-                # Commit expiration & sealed_token wipe cleanly (do not raise inside transaction!)
-                tx.update(pickup_ref, {"state": CaseState.EXPIRED.value, "sealed_token": None})
-                tx.update(
-                    self._db.collection("claims").document(rec["claim_id"]),
-                    {"state": CaseState.EXPIRED.value, "updated_at": now_utc},
-                )
-                tx.update(
-                    self._db.collection("reports").document(rec["lost_report_id"]),
-                    {"state": CaseState.EXPIRED.value, "updated_at": now_utc},
-                )
-                tx.update(
-                    self._db.collection("reports").document(rec["found_report_id"]),
-                    {"state": CaseState.REPORTED.value, "updated_at": now_utc},
-                )
+                self._expire_pickup_in_tx(tx, pickup_ref, rec, now_utc)
                 return "expired", rec
             if not hmac.compare_digest(str(rec.get("token_hash", "")), token_hash):
                 return "invalid_token", rec
-
-            updates = {
-                "redeemed": True,
-                "staff_confirmed": True,
-                "claimant_confirmed": True,
-                "state": CaseState.RETURNED.value,
-                "sealed_token": None,
-                "redeemed_at": now_utc,
-            }
-            tx.update(pickup_ref, updates)
-            tx.update(
-                self._db.collection("claims").document(rec["claim_id"]),
-                {"state": CaseState.RETURNED.value, "updated_at": now_utc},
+            updated = self._finalize_pickup_return_in_tx(
+                tx,
+                pickup_ref,
+                rec,
+                now_utc,
+                {"staff_confirmed": True, "claimant_confirmed": True},
             )
-            for rid in (rec["lost_report_id"], rec["found_report_id"]):
-                tx.update(
-                    self._db.collection("reports").document(rid),
-                    {"state": CaseState.RETURNED.value, "updated_at": now_utc},
-                )
-            rec.update(updates)
-            return "ok", rec
+            return "ok", updated
 
         outcome, rec = _redeem(transaction)
-        if outcome == "not_found":
-            raise PickupRedeemError("Pickup record not found.", status_code=404)
-        if outcome == "replayed":
-            raise PickupRedeemError("Pickup token has already been used (replay rejected).", status_code=409)
-        if outcome == "inactive":
-            raise PickupRedeemError("Pickup is no longer active.", status_code=409)
-        if outcome == "expired":
-            raise PickupRedeemError("Pickup token has expired.", status_code=410)
-        if outcome == "invalid_token":
-            raise PickupRedeemError("Invalid pickup token.", status_code=403)
+        error_map = {
+            "not_found": ("Pickup record not found.", 404),
+            "replayed": ("Pickup token has already been used (replay rejected).", 409),
+            "inactive": ("Pickup is no longer active.", 409),
+            "expired": ("Pickup token has expired.", 410),
+            "invalid_token": ("Invalid pickup token.", 403),
+        }
+        if outcome in error_map:
+            msg, code = error_map[outcome]
+            raise PickupRedeemError(msg, status_code=code)
         return cast(dict[str, Any], rec)
 
     def add_event(self, event: dict[str, Any]) -> dict[str, Any]:
@@ -520,15 +510,12 @@ class FirestoreRepository:
         return [d.to_dict() or {} for d in query.stream()]
 
     def resolve_abuse_report(self, abuse_id: str, status: str, reviewer_uid: str) -> dict[str, Any] | None:
-        ref = self._db.collection("abuse_reports").document(abuse_id)
-        try:
-            ref.update({"status": status, "reviewed_by_uid": reviewer_uid})
-        except Exception:
-            if not ref.get().exists:
-                return None
-            raise
-        snap = ref.get()
-        return cast(dict[str, Any], snap.to_dict()) if snap.exists else None
+        return self._update_existing_doc(
+            "abuse_reports",
+            abuse_id,
+            {"status": status, "reviewed_by_uid": reviewer_uid},
+            set_updated_at=False,
+        )
 
     def get_user_role(self, uid: str) -> Role | None:
         snap = self._db.collection("user_roles").document(uid).get()

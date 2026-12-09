@@ -1,5 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { api, ApiError } from '../api/client';
+import { CAMPUS_AREAS, ITEM_CATEGORIES } from '../types/constants';
+import { ReportAttributesPanel } from './ReportAttributesPanel';
 import type {
   CampusArea,
   ItemCategory,
@@ -14,28 +16,6 @@ interface ReportViewProps {
   onAttributesConfirmed: (report: ReportOwnerView) => void;
   onToast: (msg: string) => void;
 }
-
-const CATEGORIES: ItemCategory[] = [
-  'Wallet',
-  'Backpack',
-  'Keys',
-  'Phone',
-  'ID card',
-  'Laptop',
-  'Water bottle',
-  'Umbrella',
-  'Other',
-];
-
-const AREAS: CampusArea[] = [
-  'Library',
-  'Main block',
-  'Canteen',
-  'Hostel court',
-  'Sports ground',
-  'Science block',
-  'Admin building',
-];
 
 export function ReportView({
   token,
@@ -201,7 +181,7 @@ export function ReportView({
             value={category}
             onChange={(e) => setCategory(e.target.value as ItemCategory)}
           >
-            {CATEGORIES.map((c) => (
+            {ITEM_CATEGORIES.map((c) => (
               <option key={c} value={c}>
                 {c}
               </option>
@@ -246,7 +226,7 @@ export function ReportView({
             value={area}
             onChange={(e) => setArea(e.target.value as CampusArea)}
           >
-            {AREAS.map((a) => (
+            {CAMPUS_AREAS.map((a) => (
               <option key={a} value={a}>
                 {a}
               </option>
@@ -367,82 +347,18 @@ export function ReportView({
       </form>
 
       {pendingReview && (
-        <div
-          className={scanActive ? 'glass card scan on' : 'glass card scan'}
-          style={{ marginTop: 16 }}
-          aria-live="polite"
-        >
-          <h2>What we picked up</h2>
-          <p className="note">
-            Source: <strong>{pendingReview.extracted_attributes.source}</strong> (model latency:{' '}
-            {pendingReview.extracted_attributes.model_latency_ms} ms). Suggestions only — edit any
-            inaccurate detail before searching.
-          </p>
-          {pendingReview.extracted_attributes.warning && (
-            <div className="alert-banner" role="status" style={{ marginTop: 10 }}>
-              {pendingReview.extracted_attributes.warning}
-            </div>
-          )}
-
-          <div className="chips">
-            <span className="chip ok">Category: {pendingReview.category}</span>
-            <span
-              className={`chip ${
-                pendingReview.extracted_attributes.color_confidence >= 0.5 ? 'ok' : 'no'
-              }`}
-            >
-              Colour confidence:{' '}
-              {Math.round(pendingReview.extracted_attributes.color_confidence * 100)}%
-            </span>
-            <span className="chip ok">
-              Photo: {pendingReview.has_photo ? 'sanitized & private' : 'none'}
-            </span>
-          </div>
-
-          <div className="form" style={{ marginTop: 12 }}>
-            <div>
-              <label htmlFor="edit-col">Colour</label>
-              <input
-                id="edit-col"
-                type="text"
-                maxLength={30}
-                value={editColor}
-                onChange={(e) => setEditColor(e.target.value)}
-              />
-            </div>
-            <div>
-              <label htmlFor="edit-mat">Material or brand</label>
-              <input
-                id="edit-mat"
-                type="text"
-                maxLength={40}
-                value={editMaterial}
-                onChange={(e) => setEditMaterial(e.target.value)}
-              />
-            </div>
-            <div>
-              <label htmlFor="edit-feat">Distinctive feature</label>
-              <input
-                id="edit-feat"
-                type="text"
-                maxLength={80}
-                value={editFeature}
-                onChange={(e) => setEditFeature(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <div className="acts2">
-            <button
-              type="button"
-              className="pill solid"
-              onClick={handleConfirmAttributes}
-              disabled={confirming}
-            >
-              {confirming ? 'Searching matches…' : 'Confirm and find matches'}
-            </button>
-          </div>
-        </div>
+        <ReportAttributesPanel
+          report={pendingReview}
+          scanActive={scanActive}
+          editColor={editColor}
+          editMaterial={editMaterial}
+          editFeature={editFeature}
+          confirming={confirming}
+          onChangeColor={setEditColor}
+          onChangeMaterial={setEditMaterial}
+          onChangeFeature={setEditFeature}
+          onConfirm={handleConfirmAttributes}
+        />
       )}
     </section>
   );

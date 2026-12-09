@@ -1,11 +1,12 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { api } from './api/client';
-import { signOutFirebase } from './api/firebaseAuth';
+import { useWorkspaceSession } from './api/useWorkspaceSession';
 import { Backdrop3D } from './components/Backdrop3D';
 import { ClaimDialog } from './components/ClaimDialog';
 import { LoginScreen } from './components/LoginScreen';
 import { NavHeader, type AppView } from './components/NavHeader';
 import { OverviewView } from './components/OverviewView';
+import type { SessionResponse } from './types/api';
 
 const ReportView = lazy(() =>
   import('./components/ReportView').then((m) => ({ default: m.ReportView })),
@@ -19,17 +20,6 @@ const PickupView = lazy(() =>
 const StaffView = lazy(() =>
   import('./components/StaffView').then((m) => ({ default: m.StaffView })),
 );
-import type {
-  AbuseReportResponse,
-  AuthenticatedUser,
-  MatchCandidate,
-  MatchListResponse,
-  OverviewResponse,
-  PickupStatusResponse,
-  ReportOwnerView,
-  SessionResponse,
-  StaffClaimSummary,
-} from './types/api';
 
 const STATE_PROGRESS: Record<string, number> = {
   reported: 0.2,
@@ -39,156 +29,154 @@ const STATE_PROGRESS: Record<string, number> = {
   returned: 1.0,
 };
 
+function triggerDive() {
+  (window as unknown as { __finditDive?: () => void }).__finditDive?.();
+}
+
+function WorkspaceViewRouter({
+  activeView,
+  ws,
+  onNavigate,
+  onAfterConfirm,
+}: {
+  activeView: AppView;
+  ws: ReturnType<typeof useWorkspaceSession>;
+  onNavigate: (v: AppView) => void;
+  onAfterConfirm: () => void;
+}) {
+  const user = ws.user!;
+  const token = ws.token!;
+  const isStaff = user.role === 'staff' || user.role === 'admin';
+  const bestScore = ws.matchData?.candidates[0]?.score ?? 0;
+
+  if (activeView === 'overview') {
+    return (
+      <OverviewView
+        userRole={user.role}
+        overview={ws.overview}
+        reports={ws.reports}
+        selectedReport={ws.selectedReport}
+        bestScore={bestScore}
+        onSelectReport={ws.selectReport}
+        onNavigate={onNavigate}
+        onMarkNotificationRead={(id) => {
+          api.markNotificationRead(token, id).then(() => ws.refreshAll(token, user));
+        }}
+      />
+    );
+  }
+  if (activeView === 'report') {
+    return (
+      <Suspense fallback={<div className="glass card empty">Loading report form…</div>}>
+        <ReportView
+          token={token}
+          onReportCreated={(rep) => {
+            ws.setSelectedReportId(rep.id);
+            ws.refreshAll(token, user, rep.id).catch(() => undefined);
+          }}
+          onAttributesConfirmed={(rep) => {
+            ws.setSelectedReportId(rep.id);
+            ws.refreshAll(token, user, rep.id).then(onAfterConfirm).catch(onAfterConfirm);
+          }}
+          onToast={ws.showToast}
+        />
+      </Suspense>
+    );
+  }
+  if (activeView === 'matches') {
+    return (
+      <Suspense fallback={<div className="glass card empty">Loading match leads…</div>}>
+        <MatchesView
+          token={token}
+          lostReport={ws.selectedReport?.report_type === 'Lost' ? ws.selectedReport : null}
+          matchData={ws.matchData}
+          onStartClaim={(cand) => ws.setClaimTarget(cand)}
+          onRefreshMatches={() => ws.refreshAll(token, user)}
+          onToast={ws.showToast}
+        />
+      </Suspense>
+    );
+  }
+  if (activeView === 'pickup') {
+    return (
+      <Suspense fallback={<div className="glass card empty">Loading pickup pass…</div>}>
+        <PickupView
+          token={token}
+          userRole={user.role}
+          pickups={ws.pickups}
+          onUpdated={() => ws.refreshAll(token, user)}
+          onToast={ws.showToast}
+        />
+      </Suspense>
+    );
+  }
+  if (activeView === 'staff' && isStaff) {
+    return (
+      <Suspense fallback={<div className="glass card empty">Loading staff queue…</div>}>
+        <StaffView
+          token={token}
+          userRole={user.role}
+          claims={ws.staffClaims}
+          abuseQueue={ws.abuseQueue}
+          onRefresh={() => ws.refreshAll(token, user)}
+          onToast={ws.showToast}
+        />
+      </Suspense>
+    );
+  }
+  return null;
+}
+
 export function App() {
-  const [token, setToken] = useState<string | null>(null);
-  const [user, setUser] = useState<AuthenticatedUser | null>(null);
-  const [appEnv, setAppEnv] = useState<'demo' | 'production'>('demo');
+  const ws = useWorkspaceSession();
   const [activeView, setActiveView] = useState<AppView>('overview');
 
-  const [overview, setOverview] = useState<OverviewResponse | null>(null);
-  const [reports, setReports] = useState<ReportOwnerView[]>([]);
-  const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
-  const [matchData, setMatchData] = useState<MatchListResponse | null>(null);
-  const [pickups, setPickups] = useState<PickupStatusResponse[]>([]);
-  const [staffClaims, setStaffClaims] = useState<StaffClaimSummary[]>([]);
-  const [abuseQueue, setAbuseQueue] = useState<AbuseReportResponse[]>([]);
-  const [claimTarget, setClaimTarget] = useState<MatchCandidate | null>(null);
-
-  const [toast, setToast] = useState('');
-  const [liveMessage, setLiveMessage] = useState('');
-
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    setLiveMessage(msg);
-  }, []);
-
-  useEffect(() => {
-    if (!toast) return;
-    const t = window.setTimeout(() => setToast(''), 3800);
-    return () => window.clearTimeout(t);
-  }, [toast]);
-
-  const selectedReport = useMemo(
-    () => reports.find((r) => r.id === selectedReportId) ?? reports.find((r) => r.report_type === 'Lost') ?? reports[0] ?? null,
-    [reports, selectedReportId],
-  );
-
-  const refreshAll = useCallback(
-    async (authToken: string, currentUser: AuthenticatedUser, preferredReportId?: string) => {
-      const [repList, pk] = await Promise.all([
-        api.listReports(authToken),
-        api.listPickups(authToken),
-      ]);
-      setReports(repList.items);
-      setPickups(pk);
-
-      const targetLost =
-        repList.items.find((r) => r.id === (preferredReportId ?? selectedReportId) && r.report_type === 'Lost') ??
-        repList.items.find((r) => r.report_type === 'Lost') ??
-        null;
-
-      const ov = await api.getOverview(authToken);
-      setOverview(ov);
-
-      if (targetLost) {
-        setSelectedReportId(targetLost.id);
-        try {
-          const m = await api.getMatches(authToken, targetLost.id);
-          setMatchData(m);
-        } catch {
-          setMatchData(null);
-        }
-      } else {
-        setMatchData(null);
-      }
-
-      if (currentUser.role === 'staff' || currentUser.role === 'admin') {
-        const [stClaims, abq] = await Promise.all([
-          api.listStaffClaims(authToken),
-          api.listAbuseQueue(authToken),
-        ]);
-        setStaffClaims(stClaims);
-        setAbuseQueue(abq);
-      }
-    },
-    [selectedReportId],
-  );
-
-  useEffect(() => {
-    if (token && user) {
-      refreshAll(token, user).catch(() => {
-        showToast('Unable to refresh workspace data.');
-      });
-    }
-  }, [token, user]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  function triggerDive() {
-    (window as unknown as { __finditDive?: () => void }).__finditDive?.();
-  }
-
   function handleSignedIn(session: SessionResponse) {
-    setToken(session.access_token);
-    setUser(session.user);
-    setAppEnv(session.app_env);
+    ws.applySession(session);
     setActiveView('overview');
     window.scrollTo?.({ top: 0, left: 0, behavior: 'auto' });
     triggerDive();
-    showToast(`Signed in as ${session.user.display_name}`);
   }
 
   async function handleSignOut() {
-    await signOutFirebase();
-    setToken(null);
-    setUser(null);
-    setOverview(null);
-    setReports([]);
-    setMatchData(null);
-    setPickups([]);
-    setStaffClaims([]);
-    setAbuseQueue([]);
-    setSelectedReportId(null);
-    setClaimTarget(null);
+    await ws.clearSession();
     setActiveView('overview');
   }
 
   function handleNavigate(view: AppView) {
-    if (view === 'staff' && user?.role !== 'staff' && user?.role !== 'admin') {
+    if (view === 'staff' && ws.user?.role !== 'staff' && ws.user?.role !== 'admin') {
       setActiveView('overview');
       return;
     }
     setActiveView(view);
     window.scrollTo?.({ top: 0, left: 0, behavior: 'auto' });
     triggerDive();
-    if (token && user) {
-      refreshAll(token, user).catch(() => undefined);
+    if (ws.token && ws.user) {
+      ws.refreshAll(ws.token, ws.user).catch(() => undefined);
     }
   }
 
   useEffect(() => {
-    if (!user) return;
+    if (!ws.user) return;
     window.scrollTo?.({ top: 0, left: 0, behavior: 'auto' });
-    const heading = document.getElementById(`h-${activeView}`);
-    if (heading) {
-      heading.focus({ preventScroll: true });
-    }
-  }, [activeView, user]);
+    document.getElementById(`h-${activeView}`)?.focus({ preventScroll: true });
+  }, [activeView, ws.user]);
 
-  const unreadCount = overview?.notifications.filter((n) => !n.read).length ?? 0;
-  const bestScore = matchData?.candidates[0]?.score ?? 0;
-  const progressFraction = selectedReport ? (STATE_PROGRESS[selectedReport.state] ?? 0.2) : 0.1;
+  const unreadCount = ws.overview?.notifications.filter((n) => !n.read).length ?? 0;
+  const progressFraction = ws.selectedReport ? (STATE_PROGRESS[ws.selectedReport.state] ?? 0.2) : 0.1;
 
   return (
     <>
       <a className="skip" href="#main">
         Skip to content
       </a>
-      <Backdrop3D dimmed={Boolean(user)} />
+      <Backdrop3D dimmed={Boolean(ws.user)} />
 
       <div className="sr" role="status" aria-live="polite">
-        {liveMessage}
+        {ws.liveMessage}
       </div>
 
-      {!user || !token ? (
+      {!ws.user || !ws.token ? (
         <main id="main" className="login-main" tabIndex={-1}>
           <LoginScreen onSignedIn={handleSignedIn} />
         </main>
@@ -198,7 +186,7 @@ export function App() {
             <i />
           </div>
           <NavHeader
-            user={user}
+            user={ws.user}
             activeView={activeView}
             progressFraction={progressFraction}
             unreadNotifications={unreadCount}
@@ -208,109 +196,33 @@ export function App() {
 
           <main id="main" tabIndex={-1}>
             <div key={activeView} className="view on">
-              {activeView === 'overview' && (
-              <OverviewView
-                userRole={user.role}
-                overview={overview}
-                reports={reports}
-                selectedReport={selectedReport}
-                bestScore={bestScore}
-                onSelectReport={(id) => {
-                  setSelectedReportId(id);
-                  const chosen = reports.find((r) => r.id === id);
-                  if (token && chosen?.report_type === 'Lost') {
-                    api
-                      .getMatches(token, id)
-                      .then(setMatchData)
-                      .catch(() => setMatchData(null));
-                  } else {
-                    setMatchData(null);
-                  }
-                }}
+              <WorkspaceViewRouter
+                activeView={activeView}
+                ws={ws}
                 onNavigate={handleNavigate}
-                onMarkNotificationRead={(id) => {
-                  api.markNotificationRead(token, id).then(() => refreshAll(token, user));
-                }}
+                onAfterConfirm={() => setActiveView('matches')}
               />
-            )}
-
-            {activeView === 'report' && (
-              <Suspense fallback={<div className="glass card empty">Loading report form…</div>}>
-                <ReportView
-                  token={token}
-                  onReportCreated={(rep) => {
-                    setSelectedReportId(rep.id);
-                    refreshAll(token, user, rep.id).catch(() => undefined);
-                  }}
-                  onAttributesConfirmed={(rep) => {
-                    setSelectedReportId(rep.id);
-                    refreshAll(token, user, rep.id)
-                      .then(() => setActiveView('matches'))
-                      .catch(() => setActiveView('matches'));
-                  }}
-                  onToast={showToast}
-                />
-              </Suspense>
-            )}
-
-            {activeView === 'matches' && (
-              <Suspense fallback={<div className="glass card empty">Loading match leads…</div>}>
-                <MatchesView
-                  token={token}
-                  lostReport={selectedReport?.report_type === 'Lost' ? selectedReport : null}
-                  matchData={matchData}
-                  onStartClaim={(cand) => setClaimTarget(cand)}
-                  onRefreshMatches={() => refreshAll(token, user)}
-                  onToast={showToast}
-                />
-              </Suspense>
-            )}
-
-            {activeView === 'pickup' && (
-              <Suspense fallback={<div className="glass card empty">Loading pickup pass…</div>}>
-                <PickupView
-                  token={token}
-                  userRole={user.role}
-                  pickups={pickups}
-                  onUpdated={() => refreshAll(token, user)}
-                  onToast={showToast}
-                />
-              </Suspense>
-            )}
-
-              {activeView === 'staff' && (user.role === 'staff' || user.role === 'admin') && (
-                <Suspense fallback={<div className="glass card empty">Loading staff queue…</div>}>
-                  <StaffView
-                    token={token}
-                    userRole={user.role}
-                    claims={staffClaims}
-                    abuseQueue={abuseQueue}
-                    onRefresh={() => refreshAll(token, user)}
-                    onToast={showToast}
-                  />
-                </Suspense>
-              )}
             </div>
           </main>
 
           <ClaimDialog
-            token={token}
-            appEnv={appEnv}
-            candidate={claimTarget}
-            attemptsRemaining={overview?.claim_attempts_remaining ?? 3}
-            onClose={() => setClaimTarget(null)}
+            token={ws.token}
+            appEnv={ws.appEnv}
+            candidate={ws.claimTarget}
+            attemptsRemaining={ws.overview?.claim_attempts_remaining ?? 3}
+            onClose={() => ws.setClaimTarget(null)}
             onClaimSubmitted={() => {
-              setClaimTarget(null);
-              showToast('Claim sent to staff review. Staff make the final call.');
-              refreshAll(token, user).then(() => setActiveView('overview'));
+              ws.setClaimTarget(null);
+              ws.showToast('Claim sent to staff review. Staff make the final call.');
+              ws.refreshAll(ws.token!, ws.user!).then(() => setActiveView('overview'));
             }}
           />
         </div>
       )}
 
-      {toast && (
+      {ws.toast && (
         <div className="toast" role="status">
-          {toast}
+          {ws.toast}
         </div>
       )}
     </>

@@ -107,6 +107,19 @@ def filter_bounded_candidates(
     return bounded
 
 
+def _score_visual_signal(lost: MatchableReport, found: MatchableReport) -> float | None:
+    """Compute bounded visual/color compatibility signal without fabricating absent photo proof."""
+    has_colors = bool(lost.color and found.color)
+    same_color = has_colors and lost.color.lower() == found.color.lower()
+    if lost.has_photo and found.has_photo:
+        if not has_colors:
+            return 0.5
+        return 0.9 if same_color else 0.35
+    if has_colors:
+        return 0.75 if same_color else 0.25
+    return None
+
+
 def score_candidate(
     lost: MatchableReport,
     found: MatchableReport,
@@ -131,14 +144,7 @@ def score_candidate(
     dist = area_distance(lost.area, found.area)
     loc_sig = max(0.0, 1.0 - (dist / 5.0))
 
-    visual_sig: float | None = None
-    if lost.has_photo and found.has_photo:
-        if lost.color and found.color:
-            visual_sig = 0.9 if lost.color.lower() == found.color.lower() else 0.35
-        else:
-            visual_sig = 0.5
-    elif lost.color and found.color:
-        visual_sig = 0.75 if lost.color.lower() == found.color.lower() else 0.25
+    visual_sig = _score_visual_signal(lost, found)
 
     raw_signals: dict[str, float | None] = {
         "category": cat_sig,

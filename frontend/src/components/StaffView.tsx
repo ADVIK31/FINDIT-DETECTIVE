@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { api, ApiError } from '../api/client';
 import type { AbuseReportResponse, Role, StaffClaimSummary } from '../types/api';
+import { StaffClaimCard } from './StaffClaimCard';
 
 interface StaffViewProps {
   token: string;
@@ -34,11 +35,8 @@ export function StaffView({
   async function handleLoadPhoto(reportId: string) {
     if (photoUrls[reportId]) return;
     const url = await api.fetchAuthorizedPhotoBlobUrl(token, reportId, false);
-    if (url) {
-      setPhotoUrls((prev) => ({ ...prev, [reportId]: url }));
-    } else {
-      onToast('No private photo stored on this report.');
-    }
+    if (url) setPhotoUrls((prev) => ({ ...prev, [reportId]: url }));
+    else onToast('No private photo stored on this report.');
   }
 
   async function handleDecision(claimId: string, decision: 'approve' | 'dispute' | 'reject') {
@@ -116,127 +114,17 @@ export function StaffView({
         </div>
       ) : (
         claims.map((c) => (
-          <article key={c.id} className="glass card tilt" style={{ marginBottom: 16 }}>
-            <h2 style={{ margin: '0 0 8px' }}>
-              Claim {c.id} on {c.found_report_id}: {c.found_category} ({c.found_area})
-            </h2>
-            <div className="chips">
-              <span className={`chip ${c.verification_band === 'consistent' ? 'ok' : 'no'}`}>
-                {c.matched_answer_count} of {c.total_questions} private answers matched (
-                {c.verification_band})
-              </span>
-              <span className="chip ok">Similarity lead: {c.similarity_score}/100</span>
-              <span className="chip ok">Attempts used: {c.attempts_used}</span>
-              <span className="chip no">State: {c.state}</span>
-            </div>
-
-            {(c.lost_description || c.found_description) && (
-              <div className="two" style={{ marginTop: 10 }}>
-                <div>
-                  <p className="mono">Lost report ({c.lost_report_id})</p>
-                  <p className="note">{c.lost_description || '—'}</p>
-                  {c.lost_color && <p className="note">Colour: {c.lost_color}</p>}
-                  {c.lost_has_photo && (
-                    <div style={{ marginTop: 8 }}>
-                      {photoUrls[c.lost_report_id] ? (
-                        <img
-                          src={photoUrls[c.lost_report_id]}
-                          alt={`Lost item ${c.lost_report_id}`}
-                          style={{ maxWidth: 180, borderRadius: 12, border: '1px solid var(--ls)' }}
-                        />
-                      ) : (
-                        <button
-                          type="button"
-                          className="pill ghost sm"
-                          onClick={() => handleLoadPhoto(c.lost_report_id)}
-                        >
-                          View lost photo
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-                <div>
-                  <p className="mono">Found report ({c.found_report_id})</p>
-                  <p className="note">{c.found_description || '—'}</p>
-                  {c.found_color && <p className="note">Colour: {c.found_color}</p>}
-                  {c.found_has_photo && (
-                    <div style={{ marginTop: 8 }}>
-                      {photoUrls[c.found_report_id] ? (
-                        <img
-                          src={photoUrls[c.found_report_id]}
-                          alt={`Found item ${c.found_report_id}`}
-                          style={{ maxWidth: 180, borderRadius: 12, border: '1px solid var(--ls)' }}
-                        />
-                      ) : (
-                        <button
-                          type="button"
-                          className="pill ghost sm"
-                          onClick={() => handleLoadPhoto(c.found_report_id)}
-                        >
-                          View found photo
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {c.state === 'claim_review' || c.state === 'disputed' ? (
-              <>
-                <div style={{ marginTop: 10 }}>
-                  <label htmlFor={`note-${c.id}`}>Staff review note</label>
-                  <input
-                    id={`note-${c.id}`}
-                    type="text"
-                    value={notes[c.id] ?? ''}
-                    onChange={(e) => setNotes((prev) => ({ ...prev, [c.id]: e.target.value }))}
-                    placeholder="Optional audit note (visible to staff)"
-                  />
-                </div>
-
-                <label className="lbl">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(revealExact[c.id])}
-                    onChange={(e) =>
-                      setRevealExact((prev) => ({ ...prev, [c.id]: e.target.checked }))
-                    }
-                  />
-                  <span>Reveal exact handoff location note to claimant upon approval</span>
-                </label>
-
-                <div className="acts2">
-                  <button
-                    type="button"
-                    className="pill solid sm"
-                    onClick={() => handleDecision(c.id, 'approve')}
-                  >
-                    Approve handoff
-                  </button>
-                  <button
-                    type="button"
-                    className="pill ghost sm"
-                    onClick={() => handleDecision(c.id, 'dispute')}
-                  >
-                    Mark disputed
-                  </button>
-                  <button
-                    type="button"
-                    className="pill danger sm"
-                    onClick={() => handleDecision(c.id, 'reject')}
-                  >
-                    Reject claim
-                  </button>
-                </div>
-              </>
-            ) : (
-              <p className="note" style={{ marginTop: 8 }}>
-                Decision recorded ({c.state}).
-              </p>
-            )}
-          </article>
+          <StaffClaimCard
+            key={c.id}
+            claim={c}
+            noteValue={notes[c.id] ?? ''}
+            revealExact={Boolean(revealExact[c.id])}
+            photoUrls={photoUrls}
+            onLoadPhoto={handleLoadPhoto}
+            onChangeNote={(val) => setNotes((prev) => ({ ...prev, [c.id]: val }))}
+            onToggleRevealExact={(val) => setRevealExact((prev) => ({ ...prev, [c.id]: val }))}
+            onDecision={(d) => handleDecision(c.id, d)}
+          />
         ))
       )}
 

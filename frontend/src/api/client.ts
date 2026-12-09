@@ -36,52 +36,63 @@ async function loadStaticDemo() {
   return import('./staticDemoStore');
 }
 
+function formatJsonError(data: unknown, status: number): string {
+  const detail = (data as { detail?: unknown })?.detail;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    const firstMsg = (detail[0] as { msg?: string } | undefined)?.msg;
+    return firstMsg || 'Validation error';
+  }
+  return `Request failed (${status})`;
+}
+
+async function parseErrorAndThrow(res: Response): Promise<never> {
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    throw new ApiError(res.status, formatJsonError(await res.json(), res.status));
+  }
+  const rawText = await res.text();
+  const detail = rawText.trimStart().startsWith('<')
+    ? `API endpoint unreachable on this host (HTTP ${res.status}).`
+    : rawText.slice(0, 200) || `Request failed (${res.status})`;
+  throw new ApiError(res.status, detail);
+}
+
 async function request<T>(
   path: string,
   options: RequestInit = {},
   token?: string | null,
 ): Promise<T> {
   const headers = new Headers(options.headers);
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
-  }
+  if (token) headers.set('Authorization', `Bearer ${token}`);
   if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-  });
-
-  if (res.status === 204) {
-    return undefined as T;
-  }
+  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  if (res.status === 204) return undefined as T;
+  if (!res.ok) return parseErrorAndThrow(res);
 
   const contentType = res.headers.get('content-type') || '';
-  if (contentType.includes('application/json')) {
-    const data = await res.json();
-    if (!res.ok) {
-      const detail =
-        typeof data?.detail === 'string'
-          ? data.detail
-          : Array.isArray(data?.detail)
-            ? data.detail[0]?.msg || 'Validation error'
-            : `Request failed (${res.status})`;
-      throw new ApiError(res.status, detail);
-    }
-    return data as T;
-  }
-
-  const rawText = await res.text();
-  if (!res.ok) {
-    const looksHtml = rawText.trimStart().startsWith('<');
-    const detail = looksHtml
-      ? `API endpoint unreachable on this host (HTTP ${res.status}).`
-      : rawText.slice(0, 200) || `Request failed (${res.status})`;
-    throw new ApiError(res.status, detail);
-  }
+  if (contentType.includes('application/json')) return (await res.json()) as T;
   return undefined as T;
+}
+
+async function dispatchWithToken<T>(
+  token: string,
+  staticCall: (demoApi: Awaited<ReturnType<typeof loadStaticDemo>>['staticDemoApi']) => T | Promise<T>,
+  httpPath: string,
+  options: RequestInit = {},
+): Promise<T> {
+  if (isStaticToken(token)) {
+    const { staticDemoApi } = await loadStaticDemo();
+    return await staticCall(staticDemoApi);
+  }
+  return request<T>(httpPath, options, token);
+}
+
+function jsonPost(body: unknown): RequestInit {
+  return { method: 'POST', body: JSON.stringify(body) };
 }
 
 export const api = {
@@ -100,26 +111,14 @@ export const api = {
           services: Record<string, ServiceStatusItem>;
         };
       }
-      if (canUseStaticDemoFallback()) {
-        const mod = await loadStaticDemo();
-        return {
-          status: 'ok',
-          app_env: 'demo',
-          services: mod.staticDemoServiceMap(),
-        };
+      if (!canUseStaticDemoFallback()) {
+        throw new ApiError(res.status, `Backend health check failed (${res.status}).`);
       }
-      throw new ApiError(res.status, `Backend health check failed (${res.status}).`);
     } catch (err) {
-      if (canUseStaticDemoFallback()) {
-        const mod = await loadStaticDemo();
-        return {
-          status: 'ok',
-          app_env: 'demo',
-          services: mod.staticDemoServiceMap(),
-        };
-      }
-      throw err;
+      if (err instanceof ApiError || !canUseStaticDemoFallback()) throw err;
     }
+    const { staticDemoServiceMap } = await loadStaticDemo();
+    return { status: 'ok', app_env: 'demo', services: staticDemoServiceMap() };
   },
 
   async demoLogin(email: string, password: string, persona: string): Promise<SessionResponse> {
@@ -129,146 +128,104 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password, persona }),
       });
-      const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
+      if ((res.headers.get('content-type') || '').includes('application/json')) {
         const data = await res.json();
-        if (!res.ok) {
-          throw new ApiError(res.status, typeof data?.detail === 'string' ? data.detail : `Sign-in failed (${res.status})`);
-        }
+        if (!res.ok) throw new ApiError(res.status, formatJsonError(data, res.status));
         return data as SessionResponse;
       }
-      if (canUseStaticDemoFallback() && (res.status === 404 || res.status >= 500)) {
-        const mod = await loadStaticDemo();
-        return mod.staticDemoApi.demoLogin(email, password, persona);
+      if (!canUseStaticDemoFallback() || (res.status !== 404 && res.status < 500)) {
+        throw new ApiError(res.status, `Backend API unreachable on this host (HTTP ${res.status}).`);
       }
-      throw new ApiError(res.status, `Backend API unreachable on this host (HTTP ${res.status}).`);
     } catch (err) {
-      if (err instanceof ApiError) throw err;
-      if (canUseStaticDemoFallback()) {
-        const mod = await loadStaticDemo();
-        return mod.staticDemoApi.demoLogin(email, password, persona);
-      }
-      throw err;
+      if (err instanceof ApiError || !canUseStaticDemoFallback()) throw err;
     }
+    const { staticDemoApi } = await loadStaticDemo();
+    return staticDemoApi.demoLogin(email, password, persona);
   },
 
-  async getMe(token: string): Promise<AuthenticatedUser> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.getMe(token);
-    }
-    return request<AuthenticatedUser>('/api/auth/me', {}, token);
-  },
+  getMe: (token: string) =>
+    dispatchWithToken<AuthenticatedUser>(token, (s) => s.getMe(token), '/api/auth/me'),
 
-  async getOverview(token: string, foundReportId?: string): Promise<OverviewResponse> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.getOverview(token);
-    }
+  getOverview: (token: string, foundReportId?: string) => {
     const q = foundReportId ? `?found_report_id=${encodeURIComponent(foundReportId)}` : '';
-    return request<OverviewResponse>(`/api/overview${q}`, {}, token);
+    return dispatchWithToken<OverviewResponse>(token, (s) => s.getOverview(token), `/api/overview${q}`);
   },
 
-  async markNotificationRead(token: string, notificationId: string): Promise<{ marked: boolean }> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.markNotificationRead(token, notificationId);
-    }
-    return request<{ marked: boolean }>(
+  markNotificationRead: (token: string, notificationId: string) =>
+    dispatchWithToken<{ marked: boolean }>(
+      token,
+      (s) => s.markNotificationRead(token, notificationId),
       `/api/notifications/${encodeURIComponent(notificationId)}/read`,
       { method: 'POST' },
-      token,
-    );
-  },
+    ),
 
-  async submitReport(token: string, formData: FormData): Promise<ReportOwnerView> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.submitReport(token, formData);
-    }
-    return request<ReportOwnerView>(
+  submitReport: (token: string, formData: FormData) =>
+    dispatchWithToken<ReportOwnerView>(
+      token,
+      (s) => s.submitReport(token, formData),
       '/api/reports',
       { method: 'POST', body: formData },
-      token,
-    );
-  },
+    ),
 
-  async listReports(token: string, limit = 20, offset = 0): Promise<ReportListResponse> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.listReports(token, limit, offset);
-    }
-    return request<ReportListResponse>(
+  listReports: (token: string, limit = 20, offset = 0) =>
+    dispatchWithToken<ReportListResponse>(
+      token,
+      (s) => s.listReports(token, limit, offset),
       `/api/reports?limit=${limit}&offset=${offset}`,
-      {},
-      token,
-    );
-  },
+    ),
 
-  async updateAttributes(
+  updateAttributes: (
     token: string,
     reportId: string,
     attrs: { color: string; material_or_brand: string; distinctive_feature: string },
-  ): Promise<ReportOwnerView> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.updateAttributes(token, reportId, attrs);
-    }
-    return request<ReportOwnerView>(
+  ) =>
+    dispatchWithToken<ReportOwnerView>(
+      token,
+      (s) => s.updateAttributes(token, reportId, attrs),
       `/api/reports/${encodeURIComponent(reportId)}/attributes`,
       { method: 'PATCH', body: JSON.stringify(attrs) },
-      token,
-    );
-  },
+    ),
 
-  async getMatches(token: string, lostReportId: string): Promise<MatchListResponse> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.getMatches(token, lostReportId);
-    }
-    return request<MatchListResponse>(
+  getMatches: (token: string, lostReportId: string) =>
+    dispatchWithToken<MatchListResponse>(
+      token,
+      (s) => s.getMatches(token, lostReportId),
       `/api/matches/${encodeURIComponent(lostReportId)}`,
-      {},
-      token,
-    );
-  },
+    ),
 
-  async dismissMatch(token: string, lostReportId: string, foundReportId: string): Promise<void> {
-    if (isStaticToken(token)) {
-      (await loadStaticDemo()).staticDemoApi.dismissMatch(token, lostReportId, foundReportId);
-      return;
-    }
-    return request<void>(
+  dismissMatch: (token: string, lostReportId: string, foundReportId: string) =>
+    dispatchWithToken<void>(
+      token,
+      (s) => s.dismissMatch(token, lostReportId, foundReportId),
       `/api/matches/${encodeURIComponent(lostReportId)}/dismiss/${encodeURIComponent(foundReportId)}`,
       { method: 'POST' },
-      token,
-    );
-  },
+    ),
 
-  async reportAbuse(
+  reportAbuse: (
     token: string,
     payload: { target_type: 'report' | 'match' | 'pickup'; target_id: string; reason: string },
-  ): Promise<AbuseReportResponse> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.reportAbuse(token, payload);
-    }
-    return request<AbuseReportResponse>(
+  ) =>
+    dispatchWithToken<AbuseReportResponse>(
+      token,
+      (s) => s.reportAbuse(token, payload),
       '/api/matches/abuse',
-      { method: 'POST', body: JSON.stringify(payload) },
+      jsonPost(payload),
+    ),
+
+  listAbuseQueue: (token: string) =>
+    dispatchWithToken<AbuseReportResponse[]>(
       token,
-    );
-  },
+      (s) => s.listAbuseQueue(token),
+      '/api/matches/abuse/queue',
+    ),
 
-  async listAbuseQueue(token: string): Promise<AbuseReportResponse[]> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.listAbuseQueue(token);
-    }
-    return request<AbuseReportResponse[]>('/api/matches/abuse/queue', {}, token);
-  },
-
-  async resolveAbuse(token: string, abuseId: string, status: 'resolved' | 'dismissed'): Promise<AbuseReportResponse> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.resolveAbuse(token, abuseId, status);
-    }
-    return request<AbuseReportResponse>(
+  resolveAbuse: (token: string, abuseId: string, status: 'resolved' | 'dismissed') =>
+    dispatchWithToken<AbuseReportResponse>(
+      token,
+      (s) => s.resolveAbuse(token, abuseId, status),
       `/api/matches/abuse/${encodeURIComponent(abuseId)}/resolve`,
-      { method: 'POST', body: JSON.stringify({ status }) },
-      token,
-    );
-  },
+      jsonPost({ status }),
+    ),
 
   async fetchAuthorizedPhotoBlobUrl(
     token: string,
@@ -283,101 +240,70 @@ export const api = {
       { headers: { Authorization: `Bearer ${token}` } },
     );
     if (!res.ok) return null;
-    const blob = await res.blob();
-    return URL.createObjectURL(blob);
+    return URL.createObjectURL(await res.blob());
   },
 
-  async submitClaim(
+  submitClaim: (
     token: string,
     payload: { lost_report_id: string; found_report_id: string; answers: string[] },
-  ): Promise<ClaimPublicResponse> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.submitClaim(token, payload);
-    }
-    return request<ClaimPublicResponse>(
-      '/api/claims',
-      { method: 'POST', body: JSON.stringify(payload) },
+  ) =>
+    dispatchWithToken<ClaimPublicResponse>(
       token,
-    );
-  },
+      (s) => s.submitClaim(token, payload),
+      '/api/claims',
+      jsonPost(payload),
+    ),
 
-  async listMyClaims(token: string): Promise<ClaimPublicResponse[]> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.listMyClaims(token);
-    }
-    return request<ClaimPublicResponse[]>('/api/claims/mine', {}, token);
-  },
+  listMyClaims: (token: string) =>
+    dispatchWithToken<ClaimPublicResponse[]>(token, (s) => s.listMyClaims(token), '/api/claims/mine'),
 
-  async listStaffClaims(token: string): Promise<StaffClaimSummary[]> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.listStaffClaims(token);
-    }
-    return request<StaffClaimSummary[]>('/api/claims/staff', {}, token);
-  },
+  listStaffClaims: (token: string) =>
+    dispatchWithToken<StaffClaimSummary[]>(token, (s) => s.listStaffClaims(token), '/api/claims/staff'),
 
-  async decideClaim(
+  decideClaim: (
     token: string,
     claimId: string,
     payload: { decision: 'approve' | 'dispute' | 'reject'; note: string; reveal_exact_location: boolean },
-  ): Promise<{ claim: ClaimPublicResponse; pickup: PickupStatusResponse | null }> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.decideClaim(token, claimId, payload);
-    }
-    return request<{ claim: ClaimPublicResponse; pickup: PickupStatusResponse | null }>(
+  ) =>
+    dispatchWithToken<{ claim: ClaimPublicResponse; pickup: PickupStatusResponse | null }>(
+      token,
+      (s) => s.decideClaim(token, claimId, payload),
       `/api/claims/${encodeURIComponent(claimId)}/decision`,
-      { method: 'POST', body: JSON.stringify(payload) },
+      jsonPost(payload),
+    ),
+
+  listPickups: (token: string) =>
+    dispatchWithToken<PickupStatusResponse[]>(token, (s) => s.listPickups(token), '/api/pickups'),
+
+  confirmPickup: (token: string, pickupId: string) =>
+    dispatchWithToken<PickupStatusResponse>(
       token,
-    );
-  },
-
-  async listPickups(token: string): Promise<PickupStatusResponse[]> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.listPickups(token);
-    }
-    return request<PickupStatusResponse[]>('/api/pickups', {}, token);
-  },
-
-  async confirmPickup(token: string, pickupId: string): Promise<PickupStatusResponse> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.confirmPickup(token, pickupId);
-    }
-    return request<PickupStatusResponse>(
+      (s) => s.confirmPickup(token, pickupId),
       `/api/pickups/${encodeURIComponent(pickupId)}/confirm`,
-      { method: 'POST', body: JSON.stringify({ confirmed_in_hand: true }) },
-      token,
-    );
-  },
+      jsonPost({ confirmed_in_hand: true }),
+    ),
 
-  async redeemPickup(token: string, pickupId: string, rawToken: string): Promise<PickupRedeemResponse> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.redeemPickup(token, pickupId, rawToken);
-    }
-    return request<PickupRedeemResponse>(
+  redeemPickup: (token: string, pickupId: string, rawToken: string) =>
+    dispatchWithToken<PickupRedeemResponse>(
+      token,
+      (s) => s.redeemPickup(token, pickupId, rawToken),
       `/api/pickups/${encodeURIComponent(pickupId)}/redeem`,
-      { method: 'POST', body: JSON.stringify({ token: rawToken }) },
-      token,
-    );
-  },
+      jsonPost({ token: rawToken }),
+    ),
 
-  async cancelPickup(token: string, pickupId: string): Promise<PickupStatusResponse> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.cancelPickup(token, pickupId);
-    }
-    return request<PickupStatusResponse>(
+  cancelPickup: (token: string, pickupId: string) =>
+    dispatchWithToken<PickupStatusResponse>(
+      token,
+      (s) => s.cancelPickup(token, pickupId),
       `/api/pickups/${encodeURIComponent(pickupId)}/cancel`,
       { method: 'POST' },
-      token,
-    );
-  },
+    ),
 
-  async runRetentionSweep(token: string): Promise<{ purged_reports: number }> {
-    if (isStaticToken(token)) {
-      return (await loadStaticDemo()).staticDemoApi.runRetentionSweep(token);
-    }
-    return request<{ purged_reports: number }>(
+  runRetentionSweep: (token: string) =>
+    dispatchWithToken<{ purged_reports: number }>(
+      token,
+      (s) => s.runRetentionSweep(token),
       '/api/admin/retention-sweep',
       { method: 'POST' },
-      token,
-    );
-  },
+    ),
 };

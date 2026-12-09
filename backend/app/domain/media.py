@@ -52,6 +52,63 @@ def detect_image_signature(data: bytes) -> str | None:
     return None
 
 
+def _validate_declared_file(
+    raw_bytes: bytes,
+    declared_mime: str | None,
+    *,
+    max_bytes: int,
+) -> str:
+    """Validate raw payload size, magic-byte signature, and declared MIME consistency."""
+    if not raw_bytes:
+        raise MediaValidationError("Uploaded file is empty.")
+    if len(raw_bytes) > max_bytes:
+        raise MediaValidationError(
+            f"Image exceeds maximum size of {max_bytes // (1024 * 1024)} MB."
+        )
+    detected_format = detect_image_signature(raw_bytes)
+    if detected_format is None:
+        raise MediaValidationError(
+            "Unsupported or unsafe file signature. Only JPEG, PNG, and WebP images are allowed."
+        )
+    if declared_mime:
+        expected_format = ALLOWED_MIME_TYPES.get(declared_mime.lower())
+        if expected_format != detected_format:
+            raise MediaValidationError(
+                "Declared MIME type does not match the actual image file signature."
+            )
+    return detected_format
+
+
+def _encode_sanitized_variants(
+    transposed: Image.Image,
+    detected_format: str,
+) -> tuple[bytes, bytes]:
+    """Strip all metadata via raw pixel round-trip and build blurred WebP thumbnail."""
+    target_mode = (
+        "RGBA"
+        if detected_format in {"PNG", "WEBP"} and "A" in transposed.mode
+        else "RGB"
+    )
+    converted = transposed.convert(target_mode)
+    converted.info.clear()
+    stripped = Image.frombytes(target_mode, converted.size, converted.tobytes())
+
+    out_buf = io.BytesIO()
+    save_kwargs: dict[str, object] = {}
+    if detected_format == "JPEG":
+        save_kwargs = {"quality": 88, "optimize": True}
+    elif detected_format == "WEBP":
+        save_kwargs = {"quality": 85}
+    stripped.save(out_buf, format=detected_format, **save_kwargs)
+
+    thumb = stripped.copy()
+    thumb.thumbnail((320, 320))
+    thumb = thumb.filter(ImageFilter.GaussianBlur(radius=4))
+    thumb_buf = io.BytesIO()
+    thumb.save(thumb_buf, format="WEBP", quality=70)
+    return out_buf.getvalue(), thumb_buf.getvalue()
+
+
 def validate_and_sanitize_image(
     raw_bytes: bytes,
     declared_mime: str | None,
@@ -60,32 +117,13 @@ def validate_and_sanitize_image(
     max_dimension: int = 4096,
 ) -> SanitizedMedia:
     """Validate signature, MIME type, size, dimensions, and strip all EXIF/metadata."""
-    if not raw_bytes:
-        raise MediaValidationError("Uploaded file is empty.")
-    if len(raw_bytes) > max_bytes:
-        raise MediaValidationError(
-            f"Image exceeds maximum size of {max_bytes // (1024 * 1024)} MB."
-        )
-
-    detected_format = detect_image_signature(raw_bytes)
-    if detected_format is None:
-        raise MediaValidationError(
-            "Unsupported or unsafe file signature. Only JPEG, PNG, and WebP images are allowed."
-        )
-
-    if declared_mime:
-        expected_format = ALLOWED_MIME_TYPES.get(declared_mime.lower())
-        if expected_format != detected_format:
-            raise MediaValidationError(
-                "Declared MIME type does not match the actual image file signature."
-            )
+    detected_format = _validate_declared_file(raw_bytes, declared_mime, max_bytes=max_bytes)
 
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
             img.verify()
         with Image.open(io.BytesIO(raw_bytes)) as img:
-            pil_format = img.format
-            if pil_format != detected_format:
+            if img.format != detected_format:
                 raise MediaValidationError("Image decoder format mismatch.")
             transposed = ImageOps.exif_transpose(img)
             width, height = transposed.size
@@ -95,34 +133,7 @@ def validate_and_sanitize_image(
                 raise MediaValidationError(
                     f"Image dimensions exceed maximum allowed ({max_dimension}x{max_dimension})."
                 )
-
-            # Re-create image from raw C byte buffer so all EXIF/ICC/XMP metadata is stripped
-            # without materializing 25M Python pixel tuples.
-            target_mode = (
-                "RGBA"
-                if detected_format in {"PNG", "WEBP"} and "A" in transposed.mode
-                else "RGB"
-            )
-            converted = transposed.convert(target_mode)
-            converted.info.clear()
-            stripped = Image.frombytes(target_mode, converted.size, converted.tobytes())
-
-            out_buf = io.BytesIO()
-            save_kwargs: dict[str, object] = {}
-            if detected_format == "JPEG":
-                save_kwargs = {"quality": 88, "optimize": True}
-            elif detected_format == "WEBP":
-                save_kwargs = {"quality": 85}
-            stripped.save(out_buf, format=detected_format, **save_kwargs)
-            clean_bytes = out_buf.getvalue()
-
-            # Create a low-res privacy-safe blurred thumbnail for pre-approval previews if needed.
-            thumb = stripped.copy()
-            thumb.thumbnail((320, 320))
-            thumb = thumb.filter(ImageFilter.GaussianBlur(radius=4))
-            thumb_buf = io.BytesIO()
-            thumb.save(thumb_buf, format="WEBP", quality=70)
-            thumb_bytes = thumb_buf.getvalue()
+            clean_bytes, thumb_bytes = _encode_sanitized_variants(transposed, detected_format)
     except MediaValidationError:
         raise
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:

@@ -5,6 +5,7 @@ import type {
   ReportOwnerView,
   Role,
 } from '../types/api';
+import { ServiceStatusCard } from './ServiceStatusCard';
 import type { AppView } from './NavHeader';
 
 interface OverviewViewProps {
@@ -123,6 +124,220 @@ function useCountUp(target: number): number {
   return val;
 }
 
+function JourneyStepsBar({
+  currentState,
+  activeIndex,
+  isTerminal,
+}: {
+  currentState: CaseState | undefined;
+  activeIndex: number;
+  isTerminal: boolean;
+}) {
+  return (
+    <ol className="steps" aria-label="Item status">
+      {JOURNEY_STEPS.map((step, i) => {
+        const done = activeIndex > i || (currentState === 'returned' && i === 4);
+        const cur = activeIndex === i && !isTerminal && currentState !== 'returned';
+        const cls = done ? 'done' : cur ? 'cur' : '';
+        const srStatus = done ? 'done' : cur ? 'current' : 'upcoming';
+        return (
+          <li key={step.key} className={cls} aria-current={cur ? 'step' : undefined}>
+            <span className="ic" aria-hidden="true">
+              {done ? '✓' : cur ? '●' : '○'}
+            </span>
+            <b>{step.label}</b>
+            <span className="sr">{srStatus}</span>
+          </li>
+        );
+      })}
+      {isTerminal && currentState && (
+        <li className="end" aria-current="step">
+          <span className="ic" aria-hidden="true">
+            !
+          </span>
+          <b>{currentState.replace('_', ' ').toUpperCase()}</b>
+          <span className="sr">terminal state</span>
+        </li>
+      )}
+    </ol>
+  );
+}
+
+function ActivityTimelineCard({ events }: { events: NonNullable<OverviewResponse['events']> }) {
+  return (
+    <div className="glass card tilt">
+      <h2>Activity timeline</h2>
+      <ol className="tl">
+        {events.length ? (
+          events.map((ev) => (
+            <li key={ev.id}>
+              <time dateTime={ev.created_at}>
+                {new Date(ev.created_at).toLocaleTimeString([], {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}
+              </time>
+              [{ev.case_id}] {ev.message}
+            </li>
+          ))
+        ) : (
+          <li>Nothing yet. Events appear here as your report moves along.</li>
+        )}
+      </ol>
+    </div>
+  );
+}
+
+function InAppNotificationsCard({
+  notifications,
+  onMarkRead,
+}: {
+  notifications: NonNullable<OverviewResponse['notifications']>;
+  onMarkRead: (id: string) => void;
+}) {
+  return (
+    <div className="glass card tilt" style={{ marginBottom: 16 }}>
+      <h2>In-app notifications</h2>
+      <ol className="tl">
+        {notifications.length ? (
+          notifications.map((n) => (
+            <li key={n.id}>
+              <strong>{n.title}:</strong> {n.body}{' '}
+              {!n.read && (
+                <button
+                  type="button"
+                  className="pill ghost sm"
+                  style={{ marginLeft: 8 }}
+                  onClick={() => onMarkRead(n.id)}
+                >
+                  Mark read
+                </button>
+              )}
+            </li>
+          ))
+        ) : (
+          <li>No notifications yet. Push notifications remain disabled unless FCM is configured.</li>
+        )}
+      </ol>
+    </div>
+  );
+}
+
+function OverviewStatsRow({
+  found,
+  score,
+  attempts,
+}: {
+  found: number;
+  score: number;
+  attempts: number;
+}) {
+  return (
+    <div className="grid3">
+      <div className="glass card tilt stat">
+        <b>{found}</b>
+        <p className="mono">Found items on file</p>
+      </div>
+      <div className="glass card tilt stat">
+        <b>{score}</b>
+        <p className="mono">Best match score</p>
+      </div>
+      <div className="glass card tilt stat">
+        <b>{attempts}</b>
+        <p className="mono">Claim attempts left</p>
+      </div>
+    </div>
+  );
+}
+
+function HowFindItWorksCard({
+  storyIdx,
+  onSelectStep,
+}: {
+  storyIdx: number;
+  onSelectStep: (idx: number) => void;
+}) {
+  const activeStory = STORY_STEPS[storyIdx] ?? STORY_STEPS[0];
+  const storyProgress = (storyIdx + 1) / STORY_STEPS.length;
+  return (
+    <section className="glass card tilt story" aria-label="How FindIt works">
+      <p className="mono">How FindIt works</p>
+      <h2 className="big">{activeStory.title}</h2>
+      <p className="sp">{activeStory.summary}</p>
+      <div className="sl" aria-hidden="true">
+        <i style={{ '--p': storyProgress } as CSSProperties} />
+      </div>
+      <ol className="dots" aria-label="Workflow steps preview">
+        {STORY_STEPS.map((st, idx) => (
+          <li key={st.title}>
+            <button
+              type="button"
+              className="dot-btn"
+              aria-label={`Workflow step ${idx + 1}: ${st.title}`}
+              aria-current={idx === storyIdx ? 'step' : undefined}
+              onClick={() => onSelectStep(idx)}
+            >
+              <i className={idx <= storyIdx ? 'on' : ''} aria-hidden="true" />
+              {st.title}
+            </button>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+function ActiveCasePicker({
+  reports,
+  selectedId,
+  onSelect,
+}: {
+  reports: ReportOwnerView[];
+  selectedId: string;
+  onSelect: (id: string) => void;
+}) {
+  if (reports.length === 0) return null;
+  return (
+    <div className="case-picker">
+      <label htmlFor="active-case-select">Active case</label>
+      <select
+        id="active-case-select"
+        value={selectedId}
+        onChange={(e) => onSelect(e.target.value)}
+      >
+        {reports.map((r) => (
+          <option key={r.id} value={r.id}>
+            {r.id} — {r.report_type} {r.category} ({r.area}) [{r.state}]
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+function NextActionBar({
+  text,
+  target,
+  cta,
+  onNavigate,
+}: {
+  text: string;
+  target?: AppView;
+  cta?: string;
+  onNavigate: (view: AppView) => void;
+}) {
+  return (
+    <div className="next glass">
+      <span>{text}</span>
+      {target && cta && (
+        <button type="button" className="pill solid sm" onClick={() => onNavigate(target)}>
+          {cta}
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function OverviewView({
   userRole,
   overview,
@@ -149,12 +364,8 @@ export function OverviewView({
   }, []);
 
   useEffect(() => {
-    const idx = Math.max(0, activeIndex);
-    setStoryIdx(idx);
+    setStoryIdx(Math.max(0, activeIndex));
   }, [activeIndex]);
-
-  const activeStory = STORY_STEPS[storyIdx] ?? STORY_STEPS[0];
-  const storyProgress = (storyIdx + 1) / STORY_STEPS.length;
 
   return (
     <section aria-labelledby="h-overview">
@@ -165,187 +376,35 @@ export function OverviewView({
             Where your item stands
           </h1>
         </div>
-        {reports.length > 0 && (
-          <div className="case-picker">
-            <label htmlFor="active-case-select">Active case</label>
-            <select
-              id="active-case-select"
-              value={selectedReport?.id ?? ''}
-              onChange={(e) => onSelectReport(e.target.value)}
-            >
-              {reports.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.id} — {r.report_type} {r.category} ({r.area}) [{r.state}]
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
+        <ActiveCasePicker
+          reports={reports}
+          selectedId={selectedReport?.id ?? ''}
+          onSelect={onSelectReport}
+        />
       </div>
 
-      <ol className="steps" aria-label="Item status">
-        {JOURNEY_STEPS.map((step, i) => {
-          const done = activeIndex > i || (currentState === 'returned' && i === 4);
-          const cur = activeIndex === i && !isTerminal && currentState !== 'returned';
-          const cls = done ? 'done' : cur ? 'cur' : '';
-          const srStatus = done ? 'done' : cur ? 'current' : 'upcoming';
-          return (
-            <li key={step.key} className={cls} aria-current={cur ? 'step' : undefined}>
-              <span className="ic" aria-hidden="true">
-                {done ? '✓' : cur ? '●' : '○'}
-              </span>
-              <b>{step.label}</b>
-              <span className="sr">{srStatus}</span>
-            </li>
-          );
-        })}
-        {isTerminal && currentState && (
-          <li className="end" aria-current="step">
-            <span className="ic" aria-hidden="true">
-              !
-            </span>
-            <b>{currentState.replace('_', ' ').toUpperCase()}</b>
-            <span className="sr">terminal state</span>
-          </li>
-        )}
-      </ol>
+      <JourneyStepsBar currentState={currentState} activeIndex={activeIndex} isTerminal={isTerminal} />
 
-      <div className="next glass">
-        <span>{nextInfo.text}</span>
-        {nextInfo.target && nextInfo.cta && (
-          <button
-            type="button"
-            className="pill solid sm"
-            onClick={() => onNavigate(nextInfo.target!)}
-          >
-            {nextInfo.cta}
-          </button>
-        )}
-      </div>
+      <NextActionBar
+        text={nextInfo.text}
+        target={nextInfo.target}
+        cta={nextInfo.cta}
+        onNavigate={onNavigate}
+      />
 
-      <div className="grid3">
-        <div className="glass card tilt stat">
-          <b>{foundStat}</b>
-          <p className="mono">Found items on file</p>
-        </div>
-        <div className="glass card tilt stat">
-          <b>{scoreStat}</b>
-          <p className="mono">Best match score</p>
-        </div>
-        <div className="glass card tilt stat">
-          <b>{attemptsStat}</b>
-          <p className="mono">Claim attempts left</p>
-        </div>
-      </div>
+      <OverviewStatsRow found={foundStat} score={scoreStat} attempts={attemptsStat} />
 
       <div className="two">
-        <div className="glass card tilt">
-          <h2>Activity timeline</h2>
-          <ol className="tl">
-            {overview?.events.length ? (
-              overview.events.map((ev) => (
-                <li key={ev.id}>
-                  <time dateTime={ev.created_at}>
-                    {new Date(ev.created_at).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
-                  </time>
-                  [{ev.case_id}] {ev.message}
-                </li>
-              ))
-            ) : (
-              <li>Nothing yet. Events appear here as your report moves along.</li>
-            )}
-          </ol>
-        </div>
-
-        <div className="glass card tilt">
-          <h2>Service status</h2>
-          <p className="note">
-            Every service below reflects its real backend connection state. Demo adapters are never
-            presented as live Google Cloud results.
-          </p>
-          <div className="chips">
-            {services.map(([key, svc]) => {
-              const cls = svc.mode === 'live' || svc.mode === 'emulator' ? 'ok' : 'no';
-              const modeLabel =
-                svc.mode === 'live'
-                  ? 'Live'
-                  : svc.mode === 'emulator'
-                    ? 'Emulator'
-                    : svc.mode === 'unavailable'
-                      ? 'Unavailable'
-                      : 'Demo adapter';
-              return (
-                <span key={key} className={`chip ${cls}`}>
-                  {svc.label}: {modeLabel}
-                </span>
-              );
-            })}
-          </div>
-          <details className="note" style={{ marginTop: 8 }}>
-            <summary>Service connection details</summary>
-            <ul style={{ margin: '8px 0 0', paddingLeft: 18 }}>
-              {services.map(([key, svc]) => (
-                <li key={key}>
-                  <strong>{svc.label}:</strong> {svc.detail}
-                </li>
-              ))}
-            </ul>
-          </details>
-        </div>
+        <ActivityTimelineCard events={overview?.events ?? []} />
+        <ServiceStatusCard services={services} />
       </div>
 
-      <div className="glass card tilt" style={{ marginBottom: 16 }}>
-        <h2>In-app notifications</h2>
-        <ol className="tl">
-          {overview?.notifications.length ? (
-            overview.notifications.map((n) => (
-              <li key={n.id}>
-                <strong>{n.title}:</strong> {n.body}{' '}
-                {!n.read && (
-                  <button
-                    type="button"
-                    className="pill ghost sm"
-                    style={{ marginLeft: 8 }}
-                    onClick={() => onMarkNotificationRead(n.id)}
-                  >
-                    Mark read
-                  </button>
-                )}
-              </li>
-            ))
-          ) : (
-            <li>No notifications yet. Push notifications remain disabled unless FCM is configured.</li>
-          )}
-        </ol>
-      </div>
+      <InAppNotificationsCard
+        notifications={overview?.notifications ?? []}
+        onMarkRead={onMarkNotificationRead}
+      />
 
-      <section className="glass card tilt story" aria-label="How FindIt works">
-        <p className="mono">How FindIt works</p>
-        <h2 className="big">{activeStory.title}</h2>
-        <p className="sp">{activeStory.summary}</p>
-        <div className="sl" aria-hidden="true">
-          <i style={{ '--p': storyProgress } as CSSProperties} />
-        </div>
-        <ol className="dots" aria-label="Workflow steps preview">
-          {STORY_STEPS.map((st, idx) => (
-            <li key={st.title}>
-              <button
-                type="button"
-                className="dot-btn"
-                aria-label={`Workflow step ${idx + 1}: ${st.title}`}
-                aria-current={idx === storyIdx ? 'step' : undefined}
-                onClick={() => setStoryIdx(idx)}
-              >
-                <i className={idx <= storyIdx ? 'on' : ''} aria-hidden="true" />
-                {st.title}
-              </button>
-            </li>
-          ))}
-        </ol>
-      </section>
+      <HowFindItWorksCard storyIdx={storyIdx} onSelectStep={setStoryIdx} />
     </section>
   );
 }

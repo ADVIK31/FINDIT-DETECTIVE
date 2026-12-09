@@ -5,18 +5,12 @@ import {
   isFrontendProductionRequested,
   signInWithFirebaseEmail,
 } from '../api/firebaseAuth';
+import { DEMO_PRESETS } from '../types/constants';
 import type { SessionResponse } from '../types/api';
 
 interface LoginScreenProps {
   onSignedIn: (session: SessionResponse) => void;
 }
-
-const DEMO_PRESETS = [
-  { label: 'Student 1', email: 'student@demo.campus', persona: 'student' },
-  { label: 'Student 2', email: 'student2@demo.campus', persona: 'student' },
-  { label: 'Campus Staff', email: 'staff@demo.campus', persona: 'staff' },
-  { label: 'Admin', email: 'admin@demo.campus', persona: 'admin' },
-] as const;
 
 const TITLE_WORDS: Array<{ cls: string; letters: string[] }> = [
   { cls: 'w w0', letters: ['F', 'i', 'n', 'd'] },
@@ -24,16 +18,120 @@ const TITLE_WORDS: Array<{ cls: string; letters: string[] }> = [
   { cls: 'w w2', letters: ['D', 'e', 't', 'e', 'c', 't', 'i', 'v', 'e'] },
 ];
 
-export function LoginScreen({ onSignedIn }: LoginScreenProps) {
-  const isProdRequested = isFrontendProductionRequested();
-  const isProdConfigured = isFirebaseWebConfigured();
-  const [backendEnv, setBackendEnv] = useState<'demo' | 'production' | null>(null);
-  const [email, setEmail] = useState(isProdRequested ? '' : 'student@demo.campus');
-  const [password, setPassword] = useState(isProdRequested ? '' : 'demo-only');
-  const [persona, setPersona] = useState<'student' | 'staff' | 'admin'>('student');
-  const [error, setError] = useState('');
-  const [submitting, setSubmitting] = useState(false);
+function DemoPresetFooter({
+  onSelectPreset,
+}: {
+  onSelectPreset: (email: string, persona: 'student' | 'staff' | 'admin') => void;
+}) {
+  return (
+    <div className="demo-foot">
+      <p className="note" role="note">
+        <strong>DEMO MODE:</strong> Synthetic accounts only (no Google Cloud services connected). Roles
+        are verified server-side.
+      </p>
+      <div className="demo-pills" aria-label="Quick-fill demo account">
+        {DEMO_PRESETS.map((preset) => (
+          <button
+            key={preset.email}
+            type="button"
+            className="pill ghost mini"
+            onClick={() => onSelectPreset(preset.email, preset.persona)}
+          >
+            {preset.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
 
+function formatLoginError(err: unknown): string {
+  if (err instanceof ApiError || err instanceof Error) return err.message;
+  return 'Sign-in failed. Verify the backend API is running.';
+}
+
+async function authenticateUser(
+  email: string,
+  password: string,
+  persona: 'student' | 'staff' | 'admin',
+  isProdConfigured: boolean,
+): Promise<SessionResponse> {
+  if (!isProdConfigured) {
+    return api.demoLogin(email, password, persona);
+  }
+  const idToken = await signInWithFirebaseEmail(email, password);
+  const user = await api.getMe(idToken);
+  return { access_token: idToken, token_type: 'bearer', user, app_env: 'production' };
+}
+
+function LoginTitle() {
+  let letterIdx = 0;
+  return (
+    <h1 className="name" id="login-title" aria-label="Find It Detective">
+      {TITLE_WORDS.map((word) => (
+        <span key={word.cls} className={word.cls}>
+          {word.letters.map((ch) => {
+            const i = letterIdx++;
+            return (
+              <span
+                key={`${word.cls}-${i}`}
+                className="l"
+                style={{ '--i': i } as CSSProperties}
+                aria-hidden="true"
+              >
+                {ch}
+              </span>
+            );
+          })}
+        </span>
+      ))}
+    </h1>
+  );
+}
+
+const PERSONA_OPTIONS: Array<['student' | 'staff' | 'admin', string]> = [
+  ['student', 'Student'],
+  ['staff', 'Campus staff'],
+  ['admin', 'Admin'],
+];
+
+function PersonaFieldset({
+  persona,
+  onChange,
+}: {
+  persona: 'student' | 'staff' | 'admin';
+  onChange: (next: 'student' | 'staff' | 'admin') => void;
+}) {
+  return (
+    <fieldset>
+      <legend>Sign in as</legend>
+      <div className="seg">
+        {PERSONA_OPTIONS.map(([val, label]) => (
+          <label key={val}>
+            <input
+              type="radio"
+              name="persona"
+              value={val}
+              checked={persona === val}
+              onChange={() => onChange(val)}
+            />
+            <span>{label}</span>
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
+function validateLoginInputs(email: string, password: string, envMismatch: boolean): string {
+  if (!/^\S+@\S+\.\S+$/.test(email.trim())) return 'Enter a valid email address like student@demo.campus.';
+  if (password.length < 4) return 'Password must be at least 4 characters.';
+  if (envMismatch) return 'Production configuration is incomplete. Demo fallback is disabled.';
+  return '';
+}
+
+function useBackendEnv(): 'demo' | 'production' | null {
+  const [backendEnv, setBackendEnv] = useState<'demo' | 'production' | null>(null);
   useEffect(() => {
     let active = true;
     api
@@ -48,6 +146,53 @@ export function LoginScreen({ onSignedIn }: LoginScreenProps) {
       active = false;
     };
   }, []);
+  return backendEnv;
+}
+
+function LoginModeFooter({
+  showDemoControls,
+  onSelectPreset,
+}: {
+  showDemoControls: boolean;
+  onSelectPreset: (email: string, persona: 'student' | 'staff' | 'admin') => void;
+}) {
+  if (!showDemoControls) {
+    return (
+      <p className="note" role="note">
+        <strong>PRODUCTION MODE:</strong> Protected by Firebase Authentication. Role authority is
+        verified server-side.
+      </p>
+    );
+  }
+  return <DemoPresetFooter onSelectPreset={onSelectPreset} />;
+}
+
+function EnvMismatchBanner({
+  visible,
+  backendEnv,
+}: {
+  visible: boolean;
+  backendEnv: 'demo' | 'production' | null;
+}) {
+  if (!visible) return null;
+  return (
+    <div className="alert-banner compact" role="alert">
+      <strong>Production Mode Misconfigured:</strong> Backend is{' '}
+      <code>{backendEnv ?? 'unreachable'}</code>, but Firebase web config is missing. Demo fallback
+      is disabled.
+    </div>
+  );
+}
+
+export function LoginScreen({ onSignedIn }: LoginScreenProps) {
+  const isProdRequested = isFrontendProductionRequested();
+  const isProdConfigured = isFirebaseWebConfigured();
+  const backendEnv = useBackendEnv();
+  const [email, setEmail] = useState(isProdRequested ? '' : 'student@demo.campus');
+  const [password, setPassword] = useState(isProdRequested ? '' : 'demo-only');
+  const [persona, setPersona] = useState<'student' | 'staff' | 'admin'>('student');
+  const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
   const envMismatch =
     (backendEnv === 'production' && !isProdConfigured) || (isProdRequested && !isProdConfigured);
@@ -55,86 +200,32 @@ export function LoginScreen({ onSignedIn }: LoginScreenProps) {
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    setError('');
-    if (!/^\S+@\S+\.\S+$/.test(email.trim())) {
-      setError('Enter a valid email address like student@demo.campus.');
-      return;
-    }
-    if (password.length < 4) {
-      setError('Password must be at least 4 characters.');
-      return;
-    }
+    const validationErr = validateLoginInputs(email, password, envMismatch);
+    setError(validationErr);
+    if (validationErr) return;
 
     setSubmitting(true);
     try {
-      if (envMismatch) {
-        setError('Production configuration is incomplete. Demo fallback is disabled.');
-        return;
-      }
-      if (isProdConfigured) {
-        const idToken = await signInWithFirebaseEmail(email.trim(), password);
-        const user = await api.getMe(idToken);
-        onSignedIn({
-          access_token: idToken,
-          token_type: 'bearer',
-          user,
-          app_env: 'production',
-        });
-      } else {
-        const session = await api.demoLogin(email.trim(), password, persona);
-        onSignedIn(session);
-      }
+      onSignedIn(await authenticateUser(email.trim(), password, persona, isProdConfigured));
     } catch (err) {
-      if (err instanceof ApiError) {
-        setError(err.message);
-      } else if (err instanceof Error) {
-        setError(err.message);
-      } else {
-        setError('Sign-in failed. Verify the backend API is running.');
-      }
+      setError(formatLoginError(err));
     } finally {
       setSubmitting(false);
     }
   }
 
-  let letterIdx = 0;
-
   return (
     <section className="login-shell" aria-labelledby="login-title">
       <div className="lg">
         <p className="mono">PS 01 — The Lost &amp; Found Detective</p>
-        <h1 className="name" id="login-title" aria-label="Find It Detective">
-          {TITLE_WORDS.map((word) => (
-            <span key={word.cls} className={word.cls}>
-              {word.letters.map((ch) => {
-                const i = letterIdx++;
-                return (
-                  <span
-                    key={`${word.cls}-${i}`}
-                    className="l"
-                    style={{ '--i': i } as CSSProperties}
-                    aria-hidden="true"
-                  >
-                    {ch}
-                  </span>
-                );
-              })}
-            </span>
-          ))}
-        </h1>
+        <LoginTitle />
         <p className="lede">
           Report what you lost or found. We search for matches, you prove it’s yours, and campus
           staff hand it back.
         </p>
 
         <form className="glass card login-form" id="lf" onSubmit={handleSubmit} noValidate>
-          {envMismatch && (
-            <div className="alert-banner compact" role="alert">
-              <strong>Production Mode Misconfigured:</strong> Backend is{' '}
-              <code>{backendEnv ?? 'unreachable'}</code>, but Firebase web config is missing. Demo
-              fallback is disabled.
-            </div>
-          )}
+          <EnvMismatchBanner visible={envMismatch} backendEnv={backendEnv} />
 
           <div>
             <label htmlFor="login-email">Email</label>
@@ -160,43 +251,7 @@ export function LoginScreen({ onSignedIn }: LoginScreenProps) {
             />
           </div>
 
-          {showDemoControls && (
-            <fieldset>
-              <legend>Sign in as</legend>
-              <div className="seg">
-                <label>
-                  <input
-                    type="radio"
-                    name="persona"
-                    value="student"
-                    checked={persona === 'student'}
-                    onChange={() => setPersona('student')}
-                  />
-                  <span>Student</span>
-                </label>
-                <label>
-                  <input
-                    type="radio"
-                    name="persona"
-                    value="staff"
-                    checked={persona === 'staff'}
-                    onChange={() => setPersona('staff')}
-                  />
-                  <span>Campus staff</span>
-                </label>
-                <label>
-                  <input
-                    type="radio"
-                    name="persona"
-                    value="admin"
-                    checked={persona === 'admin'}
-                    onChange={() => setPersona('admin')}
-                  />
-                  <span>Admin</span>
-                </label>
-              </div>
-            </fieldset>
-          )}
+          {showDemoControls && <PersonaFieldset persona={persona} onChange={setPersona} />}
 
           {error && (
             <p className="err on" id="login-err" role="alert">
@@ -208,36 +263,15 @@ export function LoginScreen({ onSignedIn }: LoginScreenProps) {
             {submitting ? 'Signing in…' : 'Sign in'}
           </button>
 
-          {showDemoControls ? (
-            <div className="demo-foot">
-              <p className="note" role="note">
-                <strong>DEMO MODE:</strong> Synthetic accounts only (no Google Cloud services
-                connected). Roles are verified server-side.
-              </p>
-              <div className="demo-pills" aria-label="Quick-fill demo account">
-                {DEMO_PRESETS.map((preset) => (
-                  <button
-                    key={preset.email}
-                    type="button"
-                    className="pill ghost mini"
-                    onClick={() => {
-                      setEmail(preset.email);
-                      setPassword('demo-only');
-                      setPersona(preset.persona);
-                      setError('');
-                    }}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : (
-            <p className="note" role="note">
-              <strong>PRODUCTION MODE:</strong> Protected by Firebase Authentication. Role authority
-              is verified server-side.
-            </p>
-          )}
+          <LoginModeFooter
+            showDemoControls={showDemoControls}
+            onSelectPreset={(presetEmail, presetPersona) => {
+              setEmail(presetEmail);
+              setPassword('demo-only');
+              setPersona(presetPersona);
+              setError('');
+            }}
+          />
         </form>
       </div>
 

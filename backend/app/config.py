@@ -102,62 +102,64 @@ class Settings(BaseSettings):
     def cors_origins(self) -> list[str]:
         return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
 
+    def _validate_production_secrets(self) -> None:
+        if "local-demo-only" in self.demo_auth_secret or "replace-with" in self.demo_auth_secret:
+            raise RuntimeError(
+                "Production startup blocked: DEMO_AUTH_SECRET must be overridden"
+            )
+        if (
+            "local-demo-only" in self.pickup_token_hmac_secret
+            or "replace-with" in self.pickup_token_hmac_secret
+        ):
+            raise RuntimeError(
+                "Production startup blocked: PICKUP_TOKEN_HMAC_SECRET must be overridden"
+            )
+
+    def _validate_production_live_backends(self) -> None:
+        if not self.use_vertex_ai:
+            raise RuntimeError(
+                "Production startup blocked: USE_VERTEX_AI=true is required "
+                "(deterministic mock extractor is disabled in production)."
+            )
+        if not has_google_genai_sdk():
+            raise RuntimeError(
+                "Production startup blocked: google-genai SDK is not installed."
+            )
+        if not has_google_adc():
+            raise RuntimeError(
+                "Production startup blocked: Google Application Default Credentials (ADC) "
+                "are missing. Run 'gcloud auth application-default login' locally or attach "
+                "a least-privilege service account on Cloud Run."
+            )
+
     def validate_startup(self, *, require_live_backends: bool = True) -> list[str]:
         """Return startup warnings or raise on invalid production configuration.
 
         Production mode fails fast instead of silently falling back to demo mode.
         """
-        warnings: list[str] = []
-        if self.app_env == "production":
-            if (
-                "local-demo-only" in self.demo_auth_secret
-                or "replace-with" in self.demo_auth_secret
-            ):
-                raise RuntimeError(
-                    "Production startup blocked: DEMO_AUTH_SECRET must be overridden"
-                )
-            if (
-                "local-demo-only" in self.pickup_token_hmac_secret
-                or "replace-with" in self.pickup_token_hmac_secret
-            ):
-                raise RuntimeError(
-                    "Production startup blocked: PICKUP_TOKEN_HMAC_SECRET must be overridden"
-                )
-            if not self.firebase_project_id:
-                raise RuntimeError("Production startup blocked: FIREBASE_PROJECT_ID is required")
+        if self.app_env != "production":
             if not self.gcp_project_id:
-                raise RuntimeError("Production startup blocked: GCP_PROJECT_ID is required")
-            if not self.gcs_bucket_name:
-                raise RuntimeError("Production startup blocked: GCS_BUCKET_NAME is required")
-            if require_live_backends and not _emulators_active():
-                if not self.use_vertex_ai:
-                    raise RuntimeError(
-                        "Production startup blocked: USE_VERTEX_AI=true is required "
-                        "(deterministic mock extractor is disabled in production)."
-                    )
-                if not has_google_genai_sdk():
-                    raise RuntimeError(
-                        "Production startup blocked: google-genai SDK is not installed."
-                    )
-                if not has_google_adc():
-                    raise RuntimeError(
-                        "Production startup blocked: Google Application Default Credentials (ADC) "
-                        "are missing. Run 'gcloud auth application-default login' locally or attach "
-                        "a least-privilege service account on Cloud Run."
-                    )
-        else:
-            if not self.gcp_project_id:
-                warnings.append(
-                    "Running in demo mode without GCP_PROJECT_ID; using local seeded adapters."
-                )
-        return warnings
+                return ["Running in demo mode without GCP_PROJECT_ID; using local seeded adapters."]
+            return []
+
+        self._validate_production_secrets()
+        if not self.firebase_project_id:
+            raise RuntimeError("Production startup blocked: FIREBASE_PROJECT_ID is required")
+        if not self.gcp_project_id:
+            raise RuntimeError("Production startup blocked: GCP_PROJECT_ID is required")
+        if not self.gcs_bucket_name:
+            raise RuntimeError("Production startup blocked: GCS_BUCKET_NAME is required")
+        if require_live_backends and not _emulators_active():
+            self._validate_production_live_backends()
+        return []
 
     def service_status(self) -> dict[str, dict[str, str]]:
         """Honest capability status for each Google service (demo vs emulator vs live)."""
         is_prod = self.app_env == "production"
         fs_emu = bool(os.getenv("FIRESTORE_EMULATOR_HOST"))
         auth_emu = bool(os.getenv("FIREBASE_AUTH_EMULATOR_HOST"))
-        gcs_emu = bool(os.getenv("STORAGE_EMULATOR_HOST") or os.getenv("FIREBASE_STORAGE_EMULATOR_HOST"))
+        gcs_emu_host = os.getenv("STORAGE_EMULATOR_HOST") or os.getenv("FIREBASE_STORAGE_EMULATOR_HOST")
+        gcs_emu = bool(gcs_emu_host)
         vertex_ready = bool(
             self.use_vertex_ai
             and self.gcp_project_id
@@ -211,7 +213,7 @@ class Settings(BaseSettings):
                     else ("live" if is_prod and self.gcs_bucket_name else "demo_adapter")
                 ),
                 "detail": (
-                    f"Storage Emulator ({os.getenv('STORAGE_EMULATOR_HOST') or os.getenv('FIREBASE_STORAGE_EMULATOR_HOST')})"  # noqa: E501
+                    f"Storage Emulator ({gcs_emu_host})"
                     if is_prod and gcs_emu
                     else (
                         f"Private bucket {self.gcs_bucket_name} (signed URL TTL {self.signed_url_ttl_seconds}s)"

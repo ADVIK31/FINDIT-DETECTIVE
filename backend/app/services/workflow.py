@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from app.adapters.ai import AttributeExtractor
@@ -37,25 +37,16 @@ from app.schemas.reports import (
     ReportCreateRequest,
     ReportOwnerView,
 )
-from app.security.auth import (
-    PermissionDeniedError,
-    generate_pickup_token,
-    hash_pickup_token,
-    seal_pickup_token,
-    unseal_pickup_token,
-)
+from app.security.auth import PermissionDeniedError
 from app.security.rate_limit import RateLimiter
 from app.security.sanitize import sanitize_public_description
+from app.services.errors import DomainNotFoundError, DomainValidationError
+from app.services.moderation_service import ModerationWorkflow
+from app.services.pickup_service import PickupWorkflow
+
+__all__ = ["DomainNotFoundError", "DomainValidationError", "WorkflowService"]
 
 logger = logging.getLogger(__name__)
-
-
-class DomainNotFoundError(LookupError):
-    """Raised when a requested resource does not exist."""
-
-
-class DomainValidationError(ValueError):
-    """Raised when business invariants reject a request."""
 
 
 class WorkflowService:
@@ -79,6 +70,19 @@ class WorkflowService:
         self.tasks = tasks
         self.notifications = notifications
         self.rate_limiter = rate_limiter
+        self._pickups = PickupWorkflow(
+            settings=settings,
+            repo=repo,
+            record_event=self._record_event,
+            notify_user=self._notify_user,
+        )
+        self._moderation = ModerationWorkflow(
+            settings=settings,
+            repo=repo,
+            storage=storage,
+            rate_limiter=rate_limiter,
+            record_event=self._record_event,
+        )
 
     def _record_event(
         self, *, case_id: str, event_type: str, message: str, actor_role: Role
@@ -134,6 +138,75 @@ class WorkflowService:
             verification_questions=list(rec.get("verification_questions") or []),
         )
 
+    def _store_sanitized_photo(
+        self, photo_bytes: bytes | None, photo_mime: str | None
+    ) -> tuple[str | None, str | None, bytes | None, str | None]:
+        if photo_bytes is None:
+            return None, None, None, None
+        sanitized_media = validate_and_sanitize_image(
+            photo_bytes,
+            photo_mime,
+            max_bytes=self.settings.max_upload_bytes,
+            max_dimension=self.settings.max_image_dimension,
+        )
+        self.storage.put_object(
+            sanitized_media.object_key, sanitized_media.clean_bytes, sanitized_media.mime_type
+        )
+        self.storage.put_object(
+            sanitized_media.thumbnail_key, sanitized_media.thumbnail_bytes, "image/webp"
+        )
+        return (
+            sanitized_media.object_key,
+            sanitized_media.thumbnail_key,
+            sanitized_media.clean_bytes,
+            sanitized_media.mime_type,
+        )
+
+    async def _resolve_attributes(
+        self,
+        *,
+        category: ItemCategory,
+        sanitized_desc: str,
+        clean_photo_bytes: bytes | None,
+        clean_mime: str | None,
+    ) -> ExtractedAttributes:
+        hasher = hashlib.sha256()
+        hasher.update(f"{category.value}:{sanitized_desc}:".encode())
+        if clean_photo_bytes:
+            hasher.update(clean_photo_bytes)
+        content_hash = hasher.hexdigest()
+
+        cached_attrs = self.repo.get_cached_attributes(content_hash)
+        if cached_attrs is not None:
+            return ExtractedAttributes(**cached_attrs)
+
+        attrs = await self.extractor.extract(
+            category=category.value,
+            description=sanitized_desc,
+            image_bytes=clean_photo_bytes,
+            image_mime=clean_mime,
+        )
+        # Never cache transient fallback errors/timeouts in shared attribute cache.
+        if attrs.source in {"vertex_ai_gemini", "demo_adapter"}:
+            self.repo.set_cached_attributes(content_hash, attrs.model_dump())
+        return attrs
+
+    def _extract_verification_pairs(self, payload: ReportCreateRequest) -> tuple[list[str], list[str]]:
+        if payload.report_type != ReportType.FOUND:
+            return [], []
+        pairs = [
+            (
+                payload.verification_question_1.strip() or "Which private detail identifies this item?",
+                payload.verification_answer_1.strip(),
+            ),
+            (
+                payload.verification_question_2.strip() or "What distinctive mark or colour is on it?",
+                payload.verification_answer_2.strip(),
+            ),
+        ]
+        filtered = [(q, a) for q, a in pairs if a]
+        return [q for q, _ in filtered], [a for _, a in filtered]
+
     async def submit_report(
         self,
         *,
@@ -142,12 +215,7 @@ class WorkflowService:
         photo_bytes: bytes | None = None,
         photo_mime: str | None = None,
     ) -> ReportOwnerView:
-        self.rate_limiter.check_and_record(
-            "report_create",
-            user.uid,
-            limit=12,
-            window_seconds=600,
-        )
+        self.rate_limiter.check_and_record("report_create", user.uid, limit=12, window_seconds=600)
 
         sanitized_desc, was_redacted = sanitize_public_description(payload.description)
         if len(sanitized_desc) < 12:
@@ -155,63 +223,16 @@ class WorkflowService:
                 "Description must retain at least 12 characters after sanitization."
             )
 
-        object_key: str | None = None
-        thumb_key: str | None = None
-        clean_photo_bytes: bytes | None = None
-        clean_mime: str | None = None
-
-        if photo_bytes is not None:
-            sanitized_media = validate_and_sanitize_image(
-                photo_bytes,
-                photo_mime,
-                max_bytes=self.settings.max_upload_bytes,
-                max_dimension=self.settings.max_image_dimension,
-            )
-            object_key = sanitized_media.object_key
-            thumb_key = sanitized_media.thumbnail_key
-            clean_photo_bytes = sanitized_media.clean_bytes
-            clean_mime = sanitized_media.mime_type
-            self.storage.put_object(object_key, clean_photo_bytes, clean_mime)
-            self.storage.put_object(thumb_key, sanitized_media.thumbnail_bytes, "image/webp")
-
-        # Deduplicate repeated identical image/description extraction using sha256 content hash.
-        hasher = hashlib.sha256()
-        hasher.update(f"{payload.category.value}:{sanitized_desc}:".encode())
-        if clean_photo_bytes:
-            hasher.update(clean_photo_bytes)
-        content_hash = hasher.hexdigest()
-
-        cached_attrs = self.repo.get_cached_attributes(content_hash)
-        if cached_attrs is not None:
-            attrs = ExtractedAttributes(**cached_attrs)
-        else:
-            attrs = await self.extractor.extract(
-                category=payload.category.value,
-                description=sanitized_desc,
-                image_bytes=clean_photo_bytes,
-                image_mime=clean_mime,
-            )
-            # Never cache transient fallback errors/timeouts in shared attribute cache
-            if attrs.source in {"vertex_ai_gemini", "demo_adapter"}:
-                self.repo.set_cached_attributes(content_hash, attrs.model_dump())
-
-        questions: list[str] = []
-        expected_answers: list[str] = []
-        if payload.report_type == ReportType.FOUND:
-            if payload.verification_answer_1.strip():
-                q1 = (
-                    payload.verification_question_1.strip()
-                    or "Which private detail identifies this item?"
-                )
-                questions.append(q1)
-                expected_answers.append(payload.verification_answer_1.strip())
-            if payload.verification_answer_2.strip():
-                q2 = (
-                    payload.verification_question_2.strip()
-                    or "What distinctive mark or colour is on it?"
-                )
-                questions.append(q2)
-                expected_answers.append(payload.verification_answer_2.strip())
+        object_key, thumb_key, clean_bytes, clean_mime = self._store_sanitized_photo(
+            photo_bytes, photo_mime
+        )
+        attrs = await self._resolve_attributes(
+            category=payload.category,
+            sanitized_desc=sanitized_desc,
+            clean_photo_bytes=clean_bytes,
+            clean_mime=clean_mime,
+        )
+        questions, expected_answers = self._extract_verification_pairs(payload)
 
         now = datetime.now(UTC)
         prefix = "L" if payload.report_type == ReportType.LOST else "F"
@@ -335,7 +356,6 @@ class WorkflowService:
             actor_role=user.role,
         )
 
-        # Re-run bounded match search if report is in REPORTED or POSSIBLE_MATCH
         if rec["report_type"] == ReportType.LOST.value and rec["state"] in {
             CaseState.REPORTED.value,
             CaseState.POSSIBLE_MATCH.value,
@@ -406,12 +426,7 @@ class WorkflowService:
         found_report_id: str,
         answers: list[str],
     ) -> ClaimPublicResponse:
-        self.rate_limiter.check_and_record(
-            "claim_attempt",
-            user.uid,
-            limit=6,
-            window_seconds=900,
-        )
+        self.rate_limiter.check_and_record("claim_attempt", user.uid, limit=6, window_seconds=900)
 
         lost_rec = self.repo.get_report(lost_report_id)
         found_rec = self.repo.get_report(found_report_id)
@@ -422,15 +437,13 @@ class WorkflowService:
         if found_rec["report_type"] != ReportType.FOUND.value:
             raise DomainValidationError("Target item must be a Found report.")
         if CaseState(found_rec["state"]) not in {CaseState.REPORTED, CaseState.POSSIBLE_MATCH}:
-            raise DomainValidationError(
-                "This found item is already reserved for pickup or closed."
-            )
+            raise DomainValidationError("This found item is already reserved for pickup or closed.")
         if CaseState(lost_rec["state"]) not in {CaseState.REPORTED, CaseState.POSSIBLE_MATCH}:
             raise DomainValidationError(
                 f"Report is already in state {lost_rec['state']} and cannot accept a new claim."
             )
 
-        # Atomic per-(found_report_id, user_uid) attempt limit prevents multi-lost-report brute force
+        # Atomic per-(found_report_id, user_uid) attempt limit prevents multi-lost-report brute force.
         allowed, attempts_now = self.repo.check_and_increment_claim_attempts(
             found_report_id,
             user.uid,
@@ -534,25 +547,25 @@ class WorkflowService:
             raise PermissionDeniedError("Staff or admin role required.")
         docs = self.repo.list_claims_for_staff()
         summaries: list[StaffClaimSummary] = []
-        for d in docs:
-            lost = self.repo.get_report(d["lost_report_id"]) or {}
-            found = self.repo.get_report(d["found_report_id"]) or {}
+        for doc in docs:
+            lost = self.repo.get_report(doc["lost_report_id"]) or {}
+            found = self.repo.get_report(doc["found_report_id"]) or {}
             lost_attrs = lost.get("extracted_attributes") or {}
             found_attrs = found.get("extracted_attributes") or {}
             summaries.append(
                 StaffClaimSummary(
-                    **self.to_claim_public(d).model_dump(),
-                    matched_answer_count=int(d["matched_answer_count"]),
-                    total_questions=int(d["total_questions"]),
-                    similarity_score=int(d["similarity_score"]),
+                    **self.to_claim_public(doc).model_dump(),
+                    matched_answer_count=int(doc["matched_answer_count"]),
+                    total_questions=int(doc["total_questions"]),
+                    similarity_score=int(doc["similarity_score"]),
                     lost_description=str(lost.get("sanitized_description", "")),
                     found_description=str(found.get("sanitized_description", "")),
                     lost_has_photo=bool(lost.get("photo_object_key")),
                     found_has_photo=bool(found.get("photo_object_key")),
                     lost_color=str(lost_attrs.get("color", "")),
                     found_color=str(found_attrs.get("color", "")),
-                    staff_note=d.get("staff_note"),
-                    reviewed_by_uid=d.get("reviewed_by_uid"),
+                    staff_note=doc.get("staff_note"),
+                    reviewed_by_uid=doc.get("reviewed_by_uid"),
                 )
             )
         return summaries
@@ -576,34 +589,11 @@ class WorkflowService:
 
         current_state = CaseState(claim["state"])
         if decision == "approve":
-            raw_token = generate_pickup_token()
-            token_hash = hash_pickup_token(raw_token, self.settings.pickup_token_hmac_secret)
-            sealed = seal_pickup_token(raw_token, self.settings.pickup_token_hmac_secret)
-            now = datetime.now(UTC)
-            expires_at = now + timedelta(seconds=self.settings.pickup_ttl_seconds)
-            found_rec = self.repo.get_report(claim["found_report_id"])
-            exact_note = (
-                (found_rec or {}).get("exact_location_note") if reveal_exact_location else None
+            pickup_doc = self._pickups.build_approved_pickup_doc(
+                claim_id=claim_id,
+                claim=claim,
+                reveal_exact_location=reveal_exact_location,
             )
-            pickup_id = f"PK-{uuid.uuid4().hex[:6].upper()}"
-            pickup_doc = {
-                "id": pickup_id,
-                "claim_id": claim_id,
-                "lost_report_id": claim["lost_report_id"],
-                "found_report_id": claim["found_report_id"],
-                "claimant_uid": claim["claimant_uid"],
-                "found_category": claim["found_category"],
-                "found_area": claim["found_area"],
-                "exact_location_note": exact_note,
-                "state": CaseState.PICKUP_ARRANGED.value,
-                "token_hash": token_hash,
-                "sealed_token": sealed,
-                "expires_at": expires_at,
-                "claimant_confirmed": False,
-                "staff_confirmed": False,
-                "redeemed": False,
-                "created_at": now,
-            }
             updated_claim, created_pickup = self.repo.approve_claim_atomically(
                 claim_id=claim_id,
                 staff_uid=staff_user.uid,
@@ -613,21 +603,17 @@ class WorkflowService:
             self._record_event(
                 case_id=claim["lost_report_id"],
                 event_type="pickup_arranged",
-                message=(
-                    f"Staff approved claim {claim_id}. Single-use pickup token issued (10 min expiry)."
-                ),
+                message=f"Staff approved claim {claim_id}. Single-use pickup token issued (10 min expiry).",
                 actor_role=staff_user.role,
             )
             self._notify_user(
                 user_id=claim["claimant_uid"],
                 title="Claim approved — pickup ready",
-                body=(
-                    f"Your claim {claim_id} was approved. Present your single-use pickup code at the desk."
-                ),
+                body=f"Your claim {claim_id} was approved. Present your single-use pickup code at the desk.",
                 case_id=claim["lost_report_id"],
                 dedupe_key=f"claim-approved-{claim_id}",
             )
-            return self.to_claim_public(updated_claim), self._to_pickup_response(
+            return self.to_claim_public(updated_claim), self._pickups.to_pickup_response(
                 created_pickup, viewer=staff_user, override_token=None
             )
 
@@ -636,11 +622,7 @@ class WorkflowService:
         self.repo.transition_case_state(claim["lost_report_id"], target)
         updated = self.repo.update_claim(
             claim_id,
-            {
-                "state": target.value,
-                "staff_note": note,
-                "reviewed_by_uid": staff_user.uid,
-            },
+            {"state": target.value, "staff_note": note, "reviewed_by_uid": staff_user.uid},
         )
         if updated is None:
             raise DomainNotFoundError("Claim not found.")
@@ -666,109 +648,18 @@ class WorkflowService:
         viewer: AuthenticatedUser,
         override_token: str | None = None,
     ) -> PickupStatusResponse:
-        is_claimant = doc["claimant_uid"] == viewer.uid
-        token_to_show: str | None = None
-        if override_token is not None and is_claimant:
-            token_to_show = override_token
-        elif (
-            is_claimant
-            and doc["state"] == CaseState.PICKUP_ARRANGED.value
-            and not doc["redeemed"]
-            and doc.get("sealed_token")
-        ):
-            try:
-                token_to_show = unseal_pickup_token(
-                    str(doc["sealed_token"]),
-                    self.settings.pickup_token_hmac_secret,
-                )
-            except Exception:
-                token_to_show = None
-
-        qr_payload = (
-            f"findit://pickup?pickup_id={doc['id']}&token={token_to_show}"
-            if token_to_show
-            else None
-        )
-        return PickupStatusResponse(
-            id=doc["id"],
-            claim_id=doc["claim_id"],
-            lost_report_id=doc["lost_report_id"],
-            found_report_id=doc["found_report_id"],
-            found_category=ItemCategory(doc["found_category"]),
-            found_area=CampusArea(doc["found_area"]),
-            exact_location_note=doc.get("exact_location_note"),
-            state=CaseState(doc["state"]),
-            pickup_token=token_to_show,
-            qr_payload=qr_payload,
-            expires_at=doc["expires_at"],
-            claimant_confirmed=bool(doc["claimant_confirmed"]),
-            staff_confirmed=bool(doc["staff_confirmed"]),
-            redeemed=bool(doc["redeemed"]),
-            created_at=doc["created_at"],
-        )
+        return self._pickups.to_pickup_response(doc, viewer=viewer, override_token=override_token)
 
     def list_pickups(self, *, user: AuthenticatedUser) -> list[PickupStatusResponse]:
-        self._sweep_expired_pickups()
-        if user.role in {Role.STAFF, Role.ADMIN}:
-            docs = self.repo.list_active_pickups()
-        else:
-            docs = self.repo.list_pickups_for_user(user.uid)
-        return [self._to_pickup_response(d, viewer=user) for d in docs]
+        return self._pickups.list_pickups(user=user)
 
     def _sweep_expired_pickups(self) -> None:
-        expired = self.repo.expire_stale_pickups(datetime.now(UTC))
-        for p in expired:
-            self._record_event(
-                case_id=p["lost_report_id"],
-                event_type="pickup_expired",
-                message=f"Pickup {p['id']} expired unused.",
-                actor_role=Role.STAFF,
-            )
+        self._pickups.sweep_expired_pickups()
 
     def confirm_pickup_side(
         self, *, user: AuthenticatedUser, pickup_id: str
     ) -> PickupStatusResponse:
-        self._sweep_expired_pickups()
-        doc = self.repo.get_pickup(pickup_id)
-        if doc is None:
-            raise DomainNotFoundError("Pickup not found.")
-        is_staff = user.role in {Role.STAFF, Role.ADMIN}
-        is_claimant = doc["claimant_uid"] == user.uid
-        if not (is_staff or is_claimant):
-            raise PermissionDeniedError("Not authorized to confirm this pickup.")
-
-        updated = self.repo.confirm_pickup_side_atomically(
-            pickup_id=pickup_id,
-            is_staff=is_staff,
-            now=datetime.now(UTC),
-        )
-        self._record_event(
-            case_id=updated["lost_report_id"],
-            event_type="pickup_side_confirmed",
-            message=(
-                f"{'Staff' if is_staff else 'Claimant'} confirmed handoff readiness for {pickup_id}."
-            ),
-            actor_role=user.role,
-        )
-
-        if updated.get("redeemed"):
-            self._record_event(
-                case_id=updated["lost_report_id"],
-                event_type="item_returned",
-                message=(
-                    f"Dual confirmation complete. Pickup {pickup_id} retired and item marked Returned."
-                ),
-                actor_role=user.role,
-            )
-            self._notify_user(
-                user_id=updated["claimant_uid"],
-                title="Item returned",
-                body=f"Case {updated['lost_report_id']} is closed. Pickup token retired.",
-                case_id=updated["lost_report_id"],
-                dedupe_key=f"returned-{pickup_id}",
-            )
-
-        return self._to_pickup_response(updated, viewer=user)
+        return self._pickups.confirm_pickup_side(user=user, pickup_id=pickup_id)
 
     def redeem_pickup_with_token(
         self,
@@ -777,60 +668,12 @@ class WorkflowService:
         pickup_id: str,
         raw_token: str,
     ) -> dict[str, Any]:
-        if staff_user.role not in {Role.STAFF, Role.ADMIN}:
-            raise PermissionDeniedError("Only campus staff can redeem a pickup token at the desk.")
-        token_hash = hash_pickup_token(raw_token, self.settings.pickup_token_hmac_secret)
-        redeemed = self.repo.redeem_pickup_atomically(
-            pickup_id=pickup_id,
-            token_hash=token_hash,
-            now=datetime.now(UTC),
+        return self._pickups.redeem_pickup_with_token(
+            staff_user=staff_user, pickup_id=pickup_id, raw_token=raw_token
         )
-        self._record_event(
-            case_id=redeemed["lost_report_id"],
-            event_type="pickup_token_redeemed",
-            message=(
-                f"Single-use token verified and redeemed at desk for {pickup_id}. Case closed."
-            ),
-            actor_role=staff_user.role,
-        )
-        self._notify_user(
-            user_id=redeemed["claimant_uid"],
-            title="Item returned",
-            body=f"Pickup {pickup_id} verified at desk and marked Returned.",
-            case_id=redeemed["lost_report_id"],
-            dedupe_key=f"returned-token-{pickup_id}",
-        )
-        return redeemed
 
     def cancel_pickup(self, *, user: AuthenticatedUser, pickup_id: str) -> PickupStatusResponse:
-        doc = self.repo.get_pickup(pickup_id)
-        if doc is None:
-            raise DomainNotFoundError("Pickup not found.")
-        if doc["claimant_uid"] != user.uid and user.role not in {Role.STAFF, Role.ADMIN}:
-            raise PermissionDeniedError("Not authorized to cancel this pickup.")
-        if doc["state"] != CaseState.PICKUP_ARRANGED.value or doc["redeemed"]:
-            raise DomainValidationError("Only an active unredeemed pickup can be cancelled.")
-
-        updated = self.repo.update_pickup(
-            pickup_id,
-            {"state": CaseState.CANCELLED.value, "sealed_token": None},
-        )
-        if updated is None:
-            raise DomainNotFoundError("Pickup not found.")
-        self.repo.update_claim(doc["claim_id"], {"state": CaseState.CANCELLED.value})
-        self.repo.transition_case_state(doc["lost_report_id"], CaseState.POSSIBLE_MATCH)
-        found = self.repo.get_report(doc["found_report_id"])
-        if found and found["state"] == CaseState.PICKUP_ARRANGED.value:
-            self.repo.transition_case_state(doc["found_report_id"], CaseState.REPORTED)
-        self._record_event(
-            case_id=doc["lost_report_id"],
-            event_type="pickup_cancelled",
-            message=(
-                f"Pickup {pickup_id} cancelled; token invalidated and report returned to matching."
-            ),
-            actor_role=user.role,
-        )
-        return self._to_pickup_response(updated, viewer=user)
+        return self._pickups.cancel_pickup(user=user, pickup_id=pickup_id)
 
     def file_abuse_report(
         self,
@@ -840,40 +683,9 @@ class WorkflowService:
         target_id: str,
         reason: str,
     ) -> AbuseReportResponse:
-        self.rate_limiter.check_and_record(
-            "abuse_report",
-            user.uid,
-            limit=5,
-            window_seconds=600,
+        return self._moderation.file_abuse_report(
+            user=user, target_type=target_type, target_id=target_id, reason=reason
         )
-        if target_type in {"report", "match"} and self.repo.get_report(target_id) is None:
-            raise DomainNotFoundError("Target report does not exist.")
-        if target_type == "pickup":
-            pk = self.repo.get_pickup(target_id)
-            if pk is None:
-                raise DomainNotFoundError("Target pickup does not exist.")
-            if pk["claimant_uid"] != user.uid and user.role not in {Role.STAFF, Role.ADMIN}:
-                raise PermissionDeniedError("Not authorized to flag this pickup.")
-
-        abuse_id = f"AB-{uuid.uuid4().hex[:6].upper()}"
-        abuse = {
-            "id": abuse_id,
-            "target_type": target_type,
-            "target_id": target_id,
-            "reason": reason.strip(),
-            "reporter_uid": user.uid,
-            "status": "open",
-            "created_at": datetime.now(UTC),
-        }
-        self.repo.create_abuse_report(abuse)
-        # Log under isolated ABUSE-* case_id so callers cannot inject events into another user's timeline
-        self._record_event(
-            case_id=abuse_id,
-            event_type="abuse_reported",
-            message=f"Abuse report {abuse_id} submitted for {target_type} {target_id}.",
-            actor_role=user.role,
-        )
-        return AbuseReportResponse(**abuse)
 
     def resolve_abuse_report(
         self,
@@ -882,18 +694,9 @@ class WorkflowService:
         abuse_id: str,
         status_value: str,
     ) -> AbuseReportResponse:
-        if staff_user.role not in {Role.STAFF, Role.ADMIN}:
-            raise PermissionDeniedError("Staff or admin role required.")
-        updated = self.repo.resolve_abuse_report(abuse_id, status_value, staff_user.uid)
-        if updated is None:
-            raise DomainNotFoundError("Abuse report not found.")
-        self._record_event(
-            case_id=abuse_id,
-            event_type="abuse_resolved",
-            message=f"Staff marked abuse report {abuse_id} as {status_value}.",
-            actor_role=staff_user.role,
+        return self._moderation.resolve_abuse_report(
+            staff_user=staff_user, abuse_id=abuse_id, status_value=status_value
         )
-        return AbuseReportResponse(**updated)
 
     def get_authorized_photo_signed_url(
         self,
@@ -902,17 +705,9 @@ class WorkflowService:
         report_id: str,
         thumbnail: bool = True,
     ) -> str | None:
-        rec = self.repo.get_report(report_id)
-        if rec is None:
-            raise DomainNotFoundError("Report not found.")
-        is_staff = user.role in {Role.STAFF, Role.ADMIN}
-        is_owner = rec["owner_uid"] == user.uid
-        if not (is_staff or is_owner):
-            raise PermissionDeniedError("Photos are private before authorized approval.")
-        key = rec.get("photo_thumb_key") if thumbnail else rec.get("photo_object_key")
-        if not key:
-            raise DomainNotFoundError("Photo not found.")
-        return self.storage.get_signed_read_url(str(key), self.settings.signed_url_ttl_seconds)
+        return self._moderation.get_authorized_photo_signed_url(
+            user=user, report_id=report_id, thumbnail=thumbnail
+        )
 
     def get_authorized_photo_bytes(
         self,
@@ -921,39 +716,9 @@ class WorkflowService:
         report_id: str,
         thumbnail: bool = True,
     ) -> tuple[bytes, str]:
-        rec = self.repo.get_report(report_id)
-        if rec is None:
-            raise DomainNotFoundError("Report not found.")
-        is_staff = user.role in {Role.STAFF, Role.ADMIN}
-        is_owner = rec["owner_uid"] == user.uid
-        if not (is_staff or is_owner):
-            raise PermissionDeniedError("Full and thumbnail photos are private before authorized approval.")
-        key = rec.get("photo_thumb_key") if thumbnail else rec.get("photo_object_key")
-        if not key:
-            raise DomainNotFoundError("Photo not found.")
-        data = self.storage.get_bytes(str(key))
-        if data is None:
-            raise DomainNotFoundError("Photo bytes unavailable.")
-        mime = "image/webp" if thumbnail else str(rec.get("photo_mime_type") or "image/jpeg")
-        return data, mime
+        return self._moderation.get_authorized_photo_bytes(
+            user=user, report_id=report_id, thumbnail=thumbnail
+        )
 
     def run_retention_sweep(self, *, admin_user: AuthenticatedUser) -> int:
-        if admin_user.role != Role.ADMIN:
-            raise PermissionDeniedError("Admin role required for retention cleanup.")
-        cutoff = datetime.now(UTC) - timedelta(days=self.settings.retention_days)
-        purged, media_keys = self.repo.purge_expired_reports(cutoff)
-        for key in media_keys:
-            try:
-                self.storage.delete_object(key)
-            except Exception as exc:
-                logger.warning("Failed deleting expired media key=%s: %s", key, type(exc).__name__)
-        self._record_event(
-            case_id="SYSTEM",
-            event_type="retention_sweep",
-            message=(
-                f"Retention sweep purged {purged} closed report(s) and {len(media_keys)} "
-                f"media object(s) older than {self.settings.retention_days} days."
-            ),
-            actor_role=admin_user.role,
-        )
-        return purged
+        return self._moderation.run_retention_sweep(admin_user=admin_user)

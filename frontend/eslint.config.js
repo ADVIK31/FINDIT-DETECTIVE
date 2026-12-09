@@ -24,6 +24,7 @@ export default tseslint.config(
       ...jsxA11y.configs.recommended.rules,
       'jsx-a11y/aria-role': ['error', { ignoreNonDOM: true }],
       'react-refresh/only-export-components': ['warn', { allowConstantExport: true }],
+      complexity: ['error', 14],
     },
   },
 );
