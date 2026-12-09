@@ -1,0 +1,35 @@
+# Environments & secrets
+.env
+.env.*
+!.env.example
+*service-account*.json
+*firebase-adminsdk*.json
+credentials*.json
+*.pem
+*.key
+*.p12
+
+# Python
+backend/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+uploads/
+backend/uploads/
+
+# Node / Frontend / Playwright / Firebase Emulators
+frontend/node_modules/
+frontend/dist/
+frontend/test-results/
+frontend/playwright-report/
+rules-tests/node_modules/
+.firebase/
+.netlify/
+*.tsbuildinfo
+
+# OS & logs
+.DS_Store
+Thumbs.db
+*.log

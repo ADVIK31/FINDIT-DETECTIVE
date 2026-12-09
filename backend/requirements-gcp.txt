@@ -1,0 +1,8 @@
+# Optional production Google Cloud & Firebase SDKs
+# Install alongside requirements.txt for Cloud Run / GCP deployment
+firebase-admin>=6.6.0
+google-cloud-firestore>=2.19.0
+google-cloud-storage>=2.18.0
+google-genai>=1.0.0
+google-cloud-tasks>=2.16.0
+google-cloud-logging>=3.11.0

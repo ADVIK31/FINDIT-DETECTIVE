@@ -1,0 +1,324 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — FindIt Detective (Campus Lost & Found)
+// ===============================================================
+//
+// Architecture Note:
+//   All mutating operations, PII redaction, AI attribute extraction,
+//   matching, claim answer verification, rate limiting, case state machine
+//   transitions, photo sanitization, and atomic pickup token redemption run
+//   exclusively on the Python FastAPI backend (Cloud Run) using Google Cloud
+//   Firestore Admin credentials (which bypass client Security Rules).
+//   Client browsers authenticate via Firebase Authentication with custom
+//   claims (`request.auth.token.role` in ['student', 'staff', 'admin']).
+//
+// Collection: reports
+// Document ID: {reportId} (e.g., "L-XXXXXX" or "F-XXXXXX")
+// Fields:
+//   - id: string (required, immutable)
+//   - owner_uid: string (required, immutable)
+//   - report_type: string (required, "Lost" | "Found")
+//   - category: string (required, ItemCategory enum)
+//   - sanitized_description: string (required)
+//   - hours_ago: number (required)
+//   - area: string (required, CampusArea enum)
+//   - location_precision: string (required, "area_only" | "building" | "exact_spot")
+//   - exact_location_note: string (optional, sensitive; never exposed to non-owners)
+//   - has_photo: bool (required)
+//   - photo_object_key: string | null (optional)
+//   - photo_thumb_key: string | null (optional)
+//   - state: string (required, CaseState enum)
+//   - extracted_attributes: map (required)
+//   - verification_questions: list<string> (required)
+//   - created_at: timestamp (required, immutable)
+//   - updated_at: timestamp (required)
+//
+// Subcollection: reports/{reportId}/private_verification
+// Document ID: {docId} (e.g., "answers")
+// Fields:
+//   - expected_answers: list<string> (strictly server-only; never client-readable)
+//
+// Collection: match_dismissals
+// Document ID: {docId} ("{lost_report_id}__{user_uid}__{found_report_id}")
+// Fields:
+//   - lost_report_id: string (required)
+//   - found_report_id: string (required)
+//   - user_uid: string (required)
+//
+// Collection: claims
+// Document ID: {claimId} (e.g., "CL-XXXXXX")
+// Fields:
+//   - id: string (required, immutable)
+//   - lost_report_id: string (required, immutable)
+//   - found_report_id: string (required, immutable)
+//   - claimant_uid: string (required, immutable)
+//   - found_category: string (required)
+//   - found_area: string (required)
+//   - state: string (required, CaseState enum)
+//   - attempts_used: int (required)
+//   - attempts_remaining: int (required)
+//   - verification_band: string (required)
+//   - matched_answer_count: int (required)
+//   - total_questions: int (required)
+//   - similarity_score: number (required)
+//   - staff_note: string | null (optional)
+//   - reviewed_by_uid: string | null (optional)
+//   - created_at: timestamp (required, immutable)
+//   - updated_at: timestamp (required)
+//
+// Collection: claim_attempts
+// Document ID: {docId} ("{lost_report_id}__{user_uid}")
+// Fields:
+//   - lost_report_id: string (required)
+//   - user_uid: string (required)
+//   - count: int (required; strictly server-managed rate/attempt counter)
+//
+// Collection: pickups
+// Document ID: {pickupId} (e.g., "PK-XXXXXX")
+// Fields:
+//   - id, claim_id, lost_report_id, found_report_id, claimant_uid: string
+//   - found_category, found_area, state: string
+//   - exact_location_note: string | null
+//   - token_hash: string (strictly server-only)
+//   - sealed_token: string | null (strictly server-only)
+//   - expires_at, created_at, redeemed_at: timestamp
+//   - claimant_confirmed, staff_confirmed, redeemed: bool
+//
+// Collection: case_events
+// Document ID: {eventId} (e.g., "EV-XXXXXXXXXX")
+// Fields:
+//   - id, case_id, event_type, message, actor_role: string (required)
+//   - created_at: timestamp (required)
+//
+// Collection: notifications
+// Document ID: {notificationId} (e.g., "NT-XXXXXXXXXX")
+// Fields:
+//   - id: string (required, immutable, 1..64 chars)
+//   - user_id: string (required, immutable, 1..128 chars)
+//   - title: string (required, immutable, 1..80 chars)
+//   - body: string (required, immutable, 1..200 chars)
+//   - case_id: string | null (optional, immutable, 1..64 chars)
+//   - read: bool (required; only field updatable by owning client)
+//   - created_at: timestamp (required, immutable)
+//
+// Collection: abuse_reports
+// Document ID: {abuseId} (e.g., "AB-XXXXXX")
+// Fields:
+//   - id, target_type, target_id, reason, reporter_uid, status: string (required)
+//   - created_at: timestamp (required)
+//
+// Collection: user_roles
+// Document ID: {uid} (Firebase Auth UID)
+// Fields:
+//   - role: string (required, "student" | "staff" | "admin"; server-managed)
+//
+// Collection: rate_limits
+// Document ID: {docId}
+// Fields:
+//   - bucket: string (required; server-managed rate-limit bucket key)
+//   - timestamps: list<number> (required; request epoch timestamps)
+//   - updated_at: number (required; epoch timestamp of last update)
+//
+// Collection: ai_attribute_cache
+// Document ID: {contentHash}
+// Fields:
+//   - extracted attributes map from server AI analysis (strictly server-only)
+//
+// Collection: fcm_tokens
+// Document ID: {uid} (Firebase Auth UID)
+// Fields:
+//   - token: string (required; Firebase Cloud Messaging registration token)
+//   - updated_at: timestamp (required)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Verify request comes from an authenticated Firebase Auth user.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Verify authenticated user matches the target UID.
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Resolve caller's role authoritatively from user_roles/{uid} when present so
+    // role revocations take effect immediately despite cached JWT custom claims;
+    // fall back to request.auth.token.role only when user_roles/{uid} does not exist.
+    function hasAnyRole(allowedRoles) {
+      return isAuthenticated() && (
+        exists(/databases/$(database)/documents/user_roles/$(request.auth.uid))
+          ? ('role' in get(/databases/$(database)/documents/user_roles/$(request.auth.uid)).data &&
+             get(/databases/$(database)/documents/user_roles/$(request.auth.uid)).data.role is string &&
+             get(/databases/$(database)/documents/user_roles/$(request.auth.uid)).data.role in allowedRoles)
+          : ('role' in request.auth.token &&
+             request.auth.token.role is string &&
+             request.auth.token.role in allowedRoles)
+      );
+    }
+
+    // Verify caller holds a trusted 'staff' or 'admin' role.
+    function isStaffOrAdmin() {
+      return hasAnyRole(['staff', 'admin']);
+    }
+
+    // Verify caller holds a trusted 'admin' role.
+    function isAdmin() {
+      return hasAnyRole(['admin']);
+    }
+
+    // Ensure immutable fields have not changed during an update.
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    // Validate the full notification schema (type safety, bounds, no extra fields).
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'user_id', 'title', 'body', 'read', 'created_at']) &&
+             data.keys().hasOnly(['id', 'user_id', 'title', 'body', 'case_id', 'read', 'created_at']) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 64 &&
+             data.user_id is string && data.user_id.size() > 0 && data.user_id.size() <= 128 &&
+             data.title is string && data.title.size() > 0 && data.title.size() <= 80 &&
+             data.body is string && data.body.size() > 0 && data.body.size() <= 200 &&
+             (!('case_id' in data) || data.case_id == null ||
+              (data.case_id is string && data.case_id.size() > 0 && data.case_id.size() <= 64)) &&
+             data.read is bool &&
+             data.created_at is timestamp;
+    }
+
+    // Clients may only toggle the boolean 'read' flag on their own notifications;
+    // all metadata, ownership, and timestamp fields remain strictly immutable.
+    function isValidNotificationUpdate() {
+      return isValidNotification(request.resource.data) &&
+             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']) &&
+             areImmutableFieldsUnchanged(['id', 'user_id', 'title', 'body', 'case_id', 'created_at']);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Reports:
+    // - Reads are restricted to the report owner or staff/admin so other users'
+    //   Found reports and sensitive `exact_location_note` details cannot be scraped.
+    // - All client writes are denied: mutations must go through the FastAPI backend
+    //   to enforce PII redaction, rate-limiting, case state machine transitions,
+    //   AI attribute extraction, and EXIF/photo sanitization.
+    match /reports/{reportId} {
+      allow read: if isAuthenticated() &&
+        (isStaffOrAdmin() || resource.data.owner_uid == request.auth.uid);
+      allow write: if false;
+
+      // Private Verification:
+      // - Stores `expected_answers` for ownership checks. Strictly denied to ALL
+      //   clients (even staff/admin browsers) so verification secrets never leak.
+      match /private_verification/{docId} {
+        allow read, write: if false;
+      }
+    }
+
+    // Match Dismissals:
+    // - Users may read only their own dismissal records.
+    // - Writes are backend-mediated so users cannot forge dismissals or bypass
+    //   ownership validation on the associated lost report.
+    match /match_dismissals/{docId} {
+      allow read: if isAuthenticated() && resource.data.user_uid == request.auth.uid;
+      allow write: if false;
+    }
+
+    // Claims:
+    // - Readable only by the claimant (`claimant_uid`) or staff/admin.
+    // - Direct client writes are denied: the FastAPI backend mediates answer
+    //   evaluation, attempt throttling, similarity scoring, and state transitions.
+    match /claims/{claimId} {
+      allow read: if isAuthenticated() &&
+        (isStaffOrAdmin() || resource.data.claimant_uid == request.auth.uid);
+      allow write: if false;
+    }
+
+    // Claim Attempts:
+    // - Strictly server-only brute-force/rate-limit attempt counters.
+    match /claim_attempts/{docId} {
+      allow read, write: if false;
+    }
+
+    // Pickups:
+    // - Strictly server-only (`allow read, write: if false`) because documents
+    //   contain `token_hash` and `sealed_token`. Active pickup status and
+    //   single-use tokens are served and atomically redeemed via FastAPI APIs.
+    match /pickups/{pickupId} {
+      allow read, write: if false;
+    }
+
+    // Case Events:
+    // - Strictly server-mediated audit trail; denied to direct client access
+    //   so case timelines and metadata are exposed only via authorized APIs.
+    match /case_events/{eventId} {
+      allow read, write: if false;
+    }
+
+    // Notifications:
+    // - Recipients may read their own notifications and toggle only the boolean
+    //   `read` field. Creation and deletion are exclusively backend-mediated
+    //   to prevent notification spoofing and preserve auditability.
+    match /notifications/{notificationId} {
+      allow read: if isAuthenticated() && resource.data.user_id == request.auth.uid;
+      allow create, delete: if false;
+      allow update: if isAuthenticated() &&
+        resource.data.user_id == request.auth.uid &&
+        isValidNotificationUpdate();
+    }
+
+    // Abuse Reports:
+    // - Strictly server-mediated moderation queue; denied to direct client
+    //   reads/writes to protect `reporter_uid` and prevent tampering.
+    match /abuse_reports/{abuseId} {
+      allow read, write: if false;
+    }
+
+    // User Roles:
+    // - Server-managed role directory; never client-writable to prevent
+    //   privilege escalation. Readable only by the user themselves or an admin.
+    match /user_roles/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow write: if false;
+    }
+
+    // Rate Limits:
+    // - Strictly server-only sliding-window rate-limit buckets; denied to all clients
+    //   so users cannot inspect or reset throttling state.
+    match /rate_limits/{docId} {
+      allow read, write: if false;
+    }
+
+    // AI Attribute Cache:
+    // - Strictly server-only cache of AI-extracted item attributes keyed by content hash.
+    match /ai_attribute_cache/{contentHash} {
+      allow read, write: if false;
+    }
+
+    // FCM Tokens:
+    // - Strictly server-only device push-notification token registry; token
+    //   registration and rotation are mediated exclusively by the FastAPI backend.
+    match /fcm_tokens/{uid} {
+      allow read, write: if false;
+    }
+
+    // Default deny: reject all reads and writes on any unmatched paths.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

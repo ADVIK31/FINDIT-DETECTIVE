@@ -1,0 +1,18 @@
+rules_version = '2';
+
+// FindIt Detective — Cloud Storage Security Rules
+// All report uploads and downloads are mediated by the FastAPI backend
+// (which validates magic bytes, strips EXIF metadata, and issues short-lived signed URLs).
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /private/reports/{allPaths=**} {
+      allow read, write: if false;
+    }
+    match /private/thumbs/{allPaths=**} {
+      allow read, write: if false;
+    }
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
