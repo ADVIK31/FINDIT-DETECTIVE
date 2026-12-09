@@ -165,4 +165,21 @@ describe('FindIt Detective UI flows & validation', () => {
     expect(screen.getByRole('button', { name: /sign in/i })).toBeDisabled();
     vi.unstubAllEnvs();
   });
+
+  it('activates clearly labeled static demo mode when static host returns 404 HTML', async () => {
+    window.sessionStorage.clear();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('<!DOCTYPE html><title>Page not found</title>', { status: 404, headers: { 'Content-Type': 'text/html' } })),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByRole('button', { name: /sign in/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /where your item stands/i })).toBeInTheDocument();
+    });
+    expect(screen.getAllByText(/Static browser demo/i).length).toBeGreaterThan(0);
+  });
 });
